@@ -28,9 +28,10 @@
 use std::{ops::Range, sync::Arc};
 
 use crate::{
-    BLOCK_SIZE, Block, FrameError, FrameErrorInner, PaxRecord, PaxValue,
+    ArchiveFormat, BLOCK_SIZE, Block, FrameError, FrameErrorInner, PaxRecord, PaxValue,
     header::{NumericFormat, is_all_nul},
     pax::PaxRecords,
+    stream::StreamPolicy,
 };
 
 /// The pax vendor namespace used by GNU sparse records.
@@ -55,20 +56,6 @@ const OLD_GNU_ENTRY_FIELD_SIZE: usize = 12;
 /// The number of decimal digits in [`u64::MAX`].
 const MAX_DECIMAL_DIGITS: usize = 20;
 
-/// The encoding that supplied a [`SparseMap`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SparseFormat {
-    /// The old GNU format, using typeflag `'S'`.
-    OldGnu,
-    /// pax sparse format 0.0, using repeated `GNU.sparse.offset` and
-    /// `GNU.sparse.numbytes` records.
-    Pax0_0,
-    /// pax sparse format 0.1, using a `GNU.sparse.map` record.
-    Pax0_1,
-    /// pax sparse format 1.0, using a map at the start of the member payload.
-    Pax1_0,
-}
-
 /// One stored data region of a sparse member.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SparseEntry {
@@ -80,13 +67,12 @@ pub struct SparseEntry {
 
 /// A validated map from the stored payload of a sparse member to its expanded contents.
 ///
-/// Entries are ordered by offset and do not overlap. Each entry lies within
-/// [`Self::real_size`], and the entry lengths sum to [`Self::stored_size`].
+/// Entries are ordered by offset and do not overlap, and their lengths sum to
+/// the stored data size. Every data region before the last fills whole
+/// blocks, and the last entry ends at [`Self::real_size`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SparseMap {
-    format: SparseFormat,
     real_size: u64,
-    stored_size: u64,
     entries: Vec<SparseEntry>,
 }
 
@@ -95,12 +81,12 @@ pub(crate) type SharedSparseMap = Arc<SparseMap>;
 impl SparseMap {
     fn new(
         position: u64,
-        format: SparseFormat,
         real_size: u64,
         stored_size: u64,
         entries: Vec<SparseEntry>,
     ) -> Result<Self, FrameError> {
-        // GNU tar, Go and Python reject sizes and offsets that do not fit in an `i64`.
+        // GNU tar, Go and Python reject sizes and offsets that do not fit in an
+        // `i64`. Checking the real size suffices, since every entry ends within it.
         if real_size > i64::MAX.cast_unsigned() {
             return Err(FrameError::invalid_sparse_map(
                 position,
@@ -157,30 +143,12 @@ impl SparseMap {
                 "map does not end at the real file size",
             ));
         }
-        Ok(Self {
-            format,
-            real_size,
-            stored_size,
-            entries,
-        })
-    }
-
-    /// Returns the encoding that supplied this map.
-    pub fn format(&self) -> SparseFormat {
-        self.format
+        Ok(Self { real_size, entries })
     }
 
     /// Returns the size of the expanded file, including holes.
     pub fn real_size(&self) -> u64 {
         self.real_size
-    }
-
-    /// Returns the number of stored data bytes in the member payload.
-    ///
-    /// This excludes the map itself, even when the map is stored in the
-    /// member payload.
-    pub fn stored_size(&self) -> u64 {
-        self.stored_size
     }
 
     /// Returns the stored data regions in payload order.
@@ -265,14 +233,7 @@ impl SparseHeader {
                 encoding: PendingEncoding::OldGnu { stored_size },
             }));
         }
-        SparseMap::new(
-            position,
-            SparseFormat::OldGnu,
-            real_size,
-            stored_size,
-            entries,
-        )
-        .map(Self::Complete)
+        SparseMap::new(position, real_size, stored_size, entries).map(Self::Complete)
     }
 
     /// Interprets the GNU sparse records in a member's local pax extension.
@@ -387,7 +348,7 @@ impl SparseHeader {
             ));
         };
         let numblocks = parse_decimal(position, numblocks)?;
-        let (format, entries) = match (sparse.map, sparse.pairs.is_empty()) {
+        let entries = match (sparse.map, sparse.pairs.is_empty()) {
             (Some(_), false) => {
                 // Go reads the 0.0 records and Python reads the 0.1 map.
                 return Err(FrameError::invalid_sparse_map(
@@ -397,10 +358,7 @@ impl SparseHeader {
             }
             // An empty map is rejected: Go reads it as a regular file and
             // Python fails to parse it.
-            (Some(map), true) => (
-                SparseFormat::Pax0_1,
-                parse_decimal_pairs(position, map.split(|byte| *byte == b','))?,
-            ),
+            (Some(map), true) => parse_decimal_pairs(position, map.split(|byte| *byte == b','))?,
             (None, false) => {
                 // Python only recognizes format 0.0 by its `GNU.sparse.size` record.
                 if sparse.size.is_none() {
@@ -409,10 +367,7 @@ impl SparseHeader {
                         "format 0.0 requires GNU.sparse.size",
                     ));
                 }
-                (
-                    SparseFormat::Pax0_0,
-                    parse_decimal_pairs(position, sparse.pairs.into_iter())?,
-                )
+                parse_decimal_pairs(position, sparse.pairs.into_iter())?
             }
             // Go reads a format 0.0 member without map records as a regular
             // file, and Python as a file of holes.
@@ -429,7 +384,7 @@ impl SparseHeader {
                 "GNU.sparse.numblocks does not match the number of map entries",
             ));
         }
-        SparseMap::new(position, format, real_size, effective_size, entries)
+        SparseMap::new(position, real_size, effective_size, entries)
             .map(|map| Some(Self::Complete(map)))
     }
 }
@@ -453,21 +408,32 @@ impl PendingSparseMap {
         }
     }
 
-    /// Consumes one map block, rejecting a map larger than `limit` bytes.
+    /// Consumes one map block.
+    ///
+    /// Old GNU extension blocks are bounded like other GNU extensions, and a
+    /// pax 1.0 map like other pax extensions.
     pub(crate) fn consume(
         mut self,
         header_position: u64,
         block: &Block,
-        limit: u64,
+        policy: &StreamPolicy,
     ) -> Result<SparseProgress, FrameError> {
         self.map_size = self
             .map_size
             .checked_add(BLOCK_SIZE as u64)
             .ok_or_else(|| FrameError::arithmetic_overflow(header_position, "sparse map size"))?;
+        let (format, limit) = match self.encoding {
+            PendingEncoding::OldGnu { .. } => (ArchiveFormat::Gnu, policy.max_gnu_extension_size),
+            PendingEncoding::Pax1_0 { .. } => (ArchiveFormat::Pax, policy.max_pax_extension_size),
+        };
         if self.map_size > limit {
             return Err(FrameError::at(
                 header_position,
-                FrameErrorInner::SparseMapTooLarge { limit },
+                FrameErrorInner::ExtensionTooLarge {
+                    format,
+                    size: self.map_size,
+                    limit,
+                },
             ));
         }
         let len = self.block_len();
@@ -502,14 +468,14 @@ impl PendingSparseMap {
                 if extended {
                     return Ok(SparseProgress::Pending(self));
                 }
-                self.complete(header_position, SparseFormat::OldGnu, stored_size)
+                self.complete(header_position, stored_size)
             }
             PendingEncoding::Pax1_0 { remaining, text } => {
                 *remaining -= len as u64;
                 let remaining = *remaining;
                 text.parse(header_position, &block[..len], &mut self.entries)?;
                 if text.complete {
-                    return self.complete(header_position, SparseFormat::Pax1_0, remaining);
+                    return self.complete(header_position, remaining);
                 }
                 if remaining == 0 {
                     return Err(FrameError::invalid_sparse_map(
@@ -522,13 +488,8 @@ impl PendingSparseMap {
         }
     }
 
-    fn complete(
-        self,
-        position: u64,
-        format: SparseFormat,
-        stored_size: u64,
-    ) -> Result<SparseProgress, FrameError> {
-        let map = SparseMap::new(position, format, self.real_size, stored_size, self.entries)?;
+    fn complete(self, position: u64, stored_size: u64) -> Result<SparseProgress, FrameError> {
+        let map = SparseMap::new(position, self.real_size, stored_size, self.entries)?;
         Ok(SparseProgress::Complete {
             map,
             remaining: stored_size,

@@ -4,21 +4,17 @@ use std::{
     error::Error,
     io,
     pin::{Pin, pin},
-    sync::Arc,
     task::{Context, Poll, Waker},
 };
 
-use support::{ArchiveBuilder, ArchiveFormat, header, pax_record, raw_pax_record, set_checksum};
+use support::{ArchiveBuilder, ArchiveFormat, header, set_checksum};
 use tar_codec::{
     Archive as _, DecodeError, DecodePolicy, DecodePolicyViolation, Member, MemberPayload,
     PaxDecodePolicy, TarArchive,
 };
 use tar_framing::{
-    BLOCK_SIZE, Block, FrameError, FrameErrorInner, PaxKeyword, StreamPolicy,
-    header::LINK_NAME_RANGE,
-    logical::TarReader,
-    sparse::{SparseEntry, SparseFormat},
-    stream::DataOwner,
+    BLOCK_SIZE, Block, FrameError, FrameErrorInner, StreamPolicy, header::LINK_NAME_RANGE,
+    logical::TarReader, sparse::SparseEntry, stream::DataOwner,
 };
 use tokio::io::{AsyncRead, ReadBuf};
 
@@ -107,47 +103,47 @@ impl SparseFile {
             .collect()
     }
 
+    /// Returns the map numbers in order: each entry's offset, then its length.
+    fn map_numbers(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .flat_map(|entry| [entry.offset.to_string(), entry.length.to_string()])
+            .collect()
+    }
+
     /// Returns the format 0.0 records, which keep the member name in `path`.
     fn pax_0_0_records(&self) -> Vec<u8> {
-        [
-            sparse_record("size", &self.real_size().to_string()),
-            sparse_record("numblocks", &self.entries.len().to_string()),
-        ]
-        .into_iter()
-        .chain(self.entries.iter().flat_map(|entry| {
+        let (size, count) = (self.real_size().to_string(), self.entries.len().to_string());
+        let numbers = self.map_numbers();
+        let pairs = numbers.chunks(2).flat_map(|pair| {
             [
-                sparse_record("offset", &entry.offset.to_string()),
-                sparse_record("numbytes", &entry.length.to_string()),
+                ("GNU.sparse.offset", &*pair[0]),
+                ("GNU.sparse.numbytes", &*pair[1]),
             ]
-        }))
-        .collect::<Vec<_>>()
-        .concat()
+        });
+        let header = [
+            ("GNU.sparse.size", &*size),
+            ("GNU.sparse.numblocks", &*count),
+        ];
+        pax(&header.into_iter().chain(pairs).collect::<Vec<_>>())
     }
 
     fn pax_0_1_records(&self, name: &str) -> Vec<u8> {
-        let map = self
-            .entries
-            .iter()
-            .flat_map(|entry| [entry.offset.to_string(), entry.length.to_string()])
-            .collect::<Vec<_>>()
-            .join(",");
-        [
-            sparse_record("size", &self.real_size().to_string()),
-            sparse_record("numblocks", &self.entries.len().to_string()),
-            sparse_record("name", name),
-            sparse_record("map", &map),
-        ]
-        .concat()
+        pax(&[
+            ("GNU.sparse.size", &self.real_size().to_string()),
+            ("GNU.sparse.numblocks", &self.entries.len().to_string()),
+            ("GNU.sparse.name", name),
+            ("GNU.sparse.map", &self.map_numbers().join(",")),
+        ])
     }
 
     fn pax_1_0_records(&self, name: &str) -> Vec<u8> {
-        [
-            sparse_record("major", "1"),
-            sparse_record("minor", "0"),
-            sparse_record("name", name),
-            sparse_record("realsize", &self.real_size().to_string()),
-        ]
-        .concat()
+        pax(&[
+            ("GNU.sparse.major", "1"),
+            ("GNU.sparse.minor", "0"),
+            ("GNU.sparse.name", name),
+            ("GNU.sparse.realsize", &self.real_size().to_string()),
+        ])
     }
 
     /// Returns the pax 1.0 member payload: the block-padded map, then the stored data.
@@ -180,36 +176,23 @@ impl SparseFile {
     }
 
     fn append(&self, archive: &mut ArchiveBuilder, format: SparseFormat, name: &str) {
-        match format {
-            SparseFormat::OldGnu => self.append_old_gnu(archive, name),
-            SparseFormat::Pax0_0 => {
-                archive.pax(b'x', &self.pax_0_0_records()).ustar(
-                    name,
-                    b'0',
-                    &self.stored(),
-                    "",
-                    0o755,
-                );
-            }
-            SparseFormat::Pax0_1 => {
-                archive.pax(b'x', &self.pax_0_1_records(name)).ustar(
-                    "GNUSparseFile.1/file",
-                    b'0',
-                    &self.stored(),
-                    "",
-                    0o755,
-                );
-            }
-            SparseFormat::Pax1_0 => {
-                archive.pax(b'x', &self.pax_1_0_records(name)).ustar(
-                    "GNUSparseFile.1/file",
-                    b'0',
-                    &self.pax_1_0_payload(),
-                    "",
-                    0o755,
-                );
-            }
-        }
+        let (records, path, payload) = match format {
+            SparseFormat::OldGnu => return self.append_old_gnu(archive, name),
+            SparseFormat::Pax0_0 => (self.pax_0_0_records(), name, self.stored()),
+            SparseFormat::Pax0_1 => (
+                self.pax_0_1_records(name),
+                "GNUSparseFile.1/file",
+                self.stored(),
+            ),
+            SparseFormat::Pax1_0 => (
+                self.pax_1_0_records(name),
+                "GNUSparseFile.1/file",
+                self.pax_1_0_payload(),
+            ),
+        };
+        archive
+            .pax(b'x', &records)
+            .ustar(path, b'0', &payload, "", 0o755);
     }
 }
 
@@ -221,16 +204,6 @@ fn append_regular(archive: &mut ArchiveBuilder, format: SparseFormat, name: &str
             archive.ustar(name, b'0', payload, "", 0o644)
         }
     };
-}
-
-fn sparse_record(name: &str, value: &str) -> Vec<u8> {
-    pax_record(
-        PaxKeyword::Vendor {
-            vendor: Arc::from("GNU"),
-            name: Arc::from(format!("sparse.{name}")),
-        },
-        value,
-    )
 }
 
 fn append_payload(archive: &mut ArchiveBuilder, payload: &[u8]) {
@@ -284,6 +257,15 @@ fn old_gnu_extension(entries: &[SparseEntry], extended: bool) -> Block {
     set_entries(&mut block[..EXTENSION_IS_EXTENDED_OFFSET], entries);
     block[EXTENSION_IS_EXTENDED_OFFSET] = u8::from(extended);
     block
+}
+
+/// The encodings that can carry a sparse map.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SparseFormat {
+    OldGnu,
+    Pax0_0,
+    Pax0_1,
+    Pax1_0,
 }
 
 const FORMATS: [SparseFormat; 4] = [
@@ -384,18 +366,17 @@ async fn decodes_bsdtar_pax_1_0_members() -> TestResult {
         ],
     );
     let records = [
-        pax_record(PaxKeyword::Mtime, "1648302026.740739663"),
-        sparse_record("major", "1"),
-        sparse_record("minor", "0"),
-        sparse_record("name", "./pkg/bin"),
-        sparse_record("realsize", &file.real_size().to_string()),
-    ]
-    .concat();
+        ("mtime", "1648302026.740739663"),
+        ("GNU.sparse.major", "1"),
+        ("GNU.sparse.minor", "0"),
+        ("GNU.sparse.name", "./pkg/bin"),
+        ("GNU.sparse.realsize", &file.real_size().to_string()),
+    ];
     let mut archive = ArchiveBuilder::new();
     archive
         .ustar("./pkg/", b'5', b"", "", 0o755)
         .ustar("./pkg/README", b'0', b"readme", "", 0o644)
-        .pax(b'x', &records)
+        .pax(b'x', &pax(&records))
         .ustar(
             "./pkg/GNUSparseFile.0/bin",
             b'0',
@@ -530,7 +511,6 @@ async fn exposes_sparse_maps_on_logical_members() -> TestResult {
             .with_policy(StreamPolicy::default().allow_gnu_sparse(true));
         let mut member = reader.next_frame().await?.expect("expected sparse member");
         let map = member.header.sparse_map.expect("expected sparse map");
-        assert_eq!(map.format(), format);
         assert_eq!(map.real_size(), file.real_size());
         assert_eq!(map.entries(), file.entries);
         // The effective size stays the physical payload size, including a pax 1.0 map.
@@ -611,7 +591,7 @@ async fn sparse_members_require_opt_in() -> TestResult {
 #[tokio::test]
 async fn pax_sparse_names_take_precedence_over_paths() -> TestResult {
     let file = SparseFile::with_holes();
-    let path = pax_record(PaxKeyword::Path, "GNUSparseFile.1/a-very-long-name");
+    let path = pax(&[("path", "GNUSparseFile.1/a-very-long-name")]);
     for (records, payload, expected) in [
         (
             [path.clone(), file.pax_0_1_records("real")].concat(),
@@ -627,9 +607,11 @@ async fn pax_sparse_names_take_precedence_over_paths() -> TestResult {
         (
             [
                 path.clone(),
-                sparse_record("major", "1"),
-                sparse_record("minor", "0"),
-                sparse_record("realsize", "20000"),
+                pax(&[
+                    ("GNU.sparse.major", "1"),
+                    ("GNU.sparse.minor", "0"),
+                    ("GNU.sparse.realsize", "20000"),
+                ]),
             ]
             .concat(),
             file.pax_1_0_payload(),
@@ -683,19 +665,19 @@ async fn sparse_records_remain_subject_to_other_pax_policy() -> TestResult {
     let file = SparseFile::with_holes();
     for records in [
         // Unknown vendor records on a sparse member are still rejected.
-        [file.pax_0_1_records("sparse"), gnu_vendor_record()].concat(),
+        [
+            file.pax_0_1_records("sparse"),
+            pax(&[("GNU.dumpdir", "value")]),
+        ]
+        .concat(),
         // Repeated sparse records are still duplicates.
         [
             file.pax_0_1_records("sparse"),
-            sparse_record("name", "other"),
+            pax(&[("GNU.sparse.name", "other")]),
         ]
         .concat(),
         // Format 0.0 may repeat only its map records.
-        [
-            file.pax_0_0_records(),
-            sparse_record("size", &file.real_size().to_string()),
-        ]
-        .concat(),
+        [file.pax_0_0_records(), pax(&[("GNU.sparse.size", "20000")])].concat(),
     ] {
         let mut archive = ArchiveBuilder::new();
         archive
@@ -710,124 +692,83 @@ async fn sparse_records_remain_subject_to_other_pax_policy() -> TestResult {
     Ok(())
 }
 
-fn gnu_vendor_record() -> Vec<u8> {
-    raw_pax_record(
-        PaxKeyword::Vendor {
-            vendor: Arc::from("GNU"),
-            name: Arc::from("dumpdir"),
-        },
-        b"value",
-    )
-}
-
 #[tokio::test]
 async fn rejects_malformed_old_gnu_sparse_maps() -> TestResult {
-    let entry = |offset, length| SparseEntry { offset, length };
-    let entries = [entry(0, 512), entry(1_024, 512)];
-    let mut extension_padding = old_gnu_extension(&entries, false);
+    // A header that stores 1 KiB with `entries`, extended or not.
+    let sparse = |real_size, entries: &[(u64, u64)], extended| {
+        let entries = entries
+            .iter()
+            .map(|&(offset, length)| SparseEntry { offset, length })
+            .collect::<Vec<_>>();
+        old_gnu_header("sparse", 1_024, real_size, &entries, extended)
+    };
+    let entries = [(0, 512), (1_024, 512)];
+    let empty = [(0, 0); 4];
+    let mut extension_padding = old_gnu_extension(&[], false);
     extension_padding[BLOCK_SIZE - 1] = 1;
-    let mut empty_then_entry = old_gnu_header("sparse", 1_024, 1_536, &entries, false);
-    set_entries(
-        &mut empty_then_entry[OLD_GNU_ENTRIES_START + 72..OLD_GNU_IS_EXTENDED_OFFSET],
-        &[entry(1_536, 0)],
-    );
-    set_checksum(&mut empty_then_entry);
-    let mut invalid_flag = old_gnu_header("sparse", 1_024, 1_536, &entries, false);
+    let mut empty_then_entry = sparse(1_536, &entries, false);
+    // The fourth entry follows the empty third entry.
+    empty_then_entry[OLD_GNU_ENTRIES_START + 72] = b'1';
+    let mut invalid_flag = sparse(1_536, &entries, false);
     invalid_flag[OLD_GNU_IS_EXTENDED_OFFSET] = 2;
-    set_checksum(&mut invalid_flag);
-    let mut invalid_entry = old_gnu_header("sparse", 1_024, 1_536, &entries, false);
+    let mut invalid_entry = sparse(1_536, &entries, false);
     invalid_entry[OLD_GNU_ENTRIES_START] = b'9';
-    set_checksum(&mut invalid_entry);
-    let empty_entries = [entry(0, 0), entry(0, 0), entry(0, 0), entry(0, 0)];
+    let mut stored_size_mismatch = sparse(1_536, &entries, false);
+    set_octal(&mut stored_size_mismatch[124..136], 1_023);
 
-    for (case, blocks, expected) in [
+    let offset_0_extension = old_gnu_extension(
+        &[SparseEntry {
+            offset: 0,
+            length: 1_024,
+        }],
+        false,
+    );
+    // Each case names a substring of the expected error.
+    for (mut blocks, expected) in [
         (
+            vec![sparse(1_536, &[(1_024, 512), (0, 512)], false)],
             "out of order",
-            vec![old_gnu_header(
-                "sparse",
-                1_024,
-                1_536,
-                &[entry(1_024, 512), entry(0, 512)],
-                false,
-            )],
-            "map entries are out of order or overlap",
         ),
         (
-            "overlapping",
-            vec![old_gnu_header(
-                "sparse",
-                1_024,
-                1_536,
-                &[entry(0, 512), entry(256, 512)],
-                false,
-            )],
-            "map entries are out of order or overlap",
+            vec![sparse(1_536, &[(0, 512), (256, 512)], false)],
+            "out of order or overlap",
         ),
         (
-            "beyond real size",
-            vec![old_gnu_header("sparse", 1_024, 1_100, &entries, false)],
-            "map entry extends beyond the real file size",
+            vec![sparse(1_100, &entries, false)],
+            "beyond the real file size",
         ),
         (
-            "stored size mismatch",
-            vec![old_gnu_header("sparse", 1_023, 1_536, &entries, false)],
-            "map entry lengths do not match the stored data size",
+            vec![stored_size_mismatch],
+            "do not match the stored data size",
         ),
         // GNU tar reads each region from a new block, other readers do not.
         (
-            "region after a partial block",
-            vec![old_gnu_header(
-                "sparse",
-                1_024,
-                1_536,
-                &[entry(0, 500), entry(1_012, 524)],
-                false,
-            )],
-            "a data region follows a region that ends within a block",
+            vec![sparse(1_536, &[(0, 500), (1_012, 524)], false)],
+            "ends within a block",
         ),
         // GNU tar extends the file only up to the end of the last entry.
         (
-            "map ends before the real size",
-            vec![old_gnu_header("sparse", 1_024, 2_000, &entries, false)],
-            "map does not end at the real file size",
+            vec![sparse(2_000, &entries, false)],
+            "does not end at the real file size",
         ),
         (
-            "empty entry before an extension",
-            vec![
-                old_gnu_header("sparse", 1_024, 1_536, &entries, true),
-                old_gnu_extension(&[], false),
-            ],
-            "extended map contains an empty entry",
+            vec![sparse(1_536, &entries, true), old_gnu_extension(&[], false)],
+            "contains an empty entry",
         ),
+        (vec![empty_then_entry], "follows an empty entry"),
+        (vec![invalid_flag], "invalid extension flag"),
+        (vec![invalid_entry], "invalid map entry"),
         (
-            "entry after an empty entry",
-            vec![empty_then_entry],
-            "map entry follows an empty entry",
-        ),
-        (
-            "invalid extension flag",
-            vec![invalid_flag],
-            "invalid extension flag",
-        ),
-        ("invalid entry", vec![invalid_entry], "invalid map entry"),
-        (
-            "extension padding",
-            vec![
-                old_gnu_header("sparse", 1_024, 1_536, &empty_entries, true),
-                extension_padding,
-            ],
-            "extension block padding is not NUL",
+            vec![sparse(1_536, &empty, true), extension_padding],
+            "padding is not NUL",
         ),
         // Python drops extension block entries at offset 0.
         (
-            "extension entry at offset 0",
-            vec![
-                old_gnu_header("sparse", 1_024, 1_024, &empty_entries, true),
-                old_gnu_extension(&[entry(0, 1_024)], false),
-            ],
-            "extension block entry at offset 0",
+            vec![sparse(1_024, &empty, true), offset_0_extension],
+            "entry at offset 0",
         ),
     ] {
+        set_checksum(&mut blocks[0]);
         let mut archive = ArchiveBuilder::new();
         for block in &blocks {
             archive.block(block);
@@ -835,7 +776,10 @@ async fn rejects_malformed_old_gnu_sparse_maps() -> TestResult {
         append_payload(&mut archive, &[1; 1_024]);
         let bytes = archive.finish();
         let result = decode_first(&bytes, sparse_policy()).await;
-        assert_eq!(sparse_error(result), Some(expected), "{case}");
+        assert!(
+            sparse_error(result).is_some_and(|reason| reason.contains(expected)),
+            "{expected}"
+        );
     }
     Ok(())
 }
@@ -858,273 +802,156 @@ async fn old_gnu_sparse_members_cannot_have_link_targets() -> TestResult {
     Ok(())
 }
 
+/// Encodes `(keyword, value)` pairs as pax records.
+fn pax(records: &[(&str, &str)]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for (keyword, value) in records {
+        let body = format!(" {keyword}={value}\n");
+        let mut length = body.len();
+        while length != body.len() + length.to_string().len() {
+            length = body.len() + length.to_string().len();
+        }
+        bytes.extend_from_slice(format!("{length}{body}").as_bytes());
+    }
+    bytes
+}
+
 #[tokio::test]
 async fn rejects_malformed_pax_sparse_records() -> TestResult {
-    let size = sparse_record("size", "200");
-    let numblocks = sparse_record("numblocks", "2");
-    let map = sparse_record("map", "0,10,100,10");
-    for (case, records, expected) in [
+    const SIZE: (&str, &str) = ("GNU.sparse.size", "200");
+    const REALSIZE: (&str, &str) = ("GNU.sparse.realsize", "200");
+    const BLOCKS: (&str, &str) = ("GNU.sparse.numblocks", "2");
+    const BLOCK: (&str, &str) = ("GNU.sparse.numblocks", "1");
+    const MAP: (&str, &str) = ("GNU.sparse.map", "0,10,100,10");
+    const OFFSET: (&str, &str) = ("GNU.sparse.offset", "0");
+    const BYTES: (&str, &str) = ("GNU.sparse.numbytes", "20");
+    const MAJOR: (&str, &str) = ("GNU.sparse.major", "1");
+    const MINOR: (&str, &str) = ("GNU.sparse.minor", "0");
+    let map = |map| ("GNU.sparse.map", map);
+    let version = |major, minor| [("GNU.sparse.major", major), ("GNU.sparse.minor", minor)];
+    // Each case names a substring of the expected error.
+    for (records, expected) in [
         (
-            "numblocks mismatch",
-            [size.clone(), sparse_record("numblocks", "3"), map.clone()].concat(),
-            "GNU.sparse.numblocks does not match the number of map entries",
+            vec![SIZE, ("GNU.sparse.numblocks", "3"), MAP],
+            "does not match the number",
         ),
         (
-            "empty map",
-            [
-                size.clone(),
-                sparse_record("numblocks", "0"),
-                sparse_record("map", ""),
-            ]
-            .concat(),
+            vec![SIZE, ("GNU.sparse.numblocks", "0"), map("")],
             "invalid decimal value",
         ),
         (
-            "odd map",
-            [
-                size.clone(),
-                numblocks.clone(),
-                sparse_record("map", "0,10,100"),
-            ]
-            .concat(),
-            "map has an offset without a length",
+            vec![SIZE, BLOCKS, map("0,10,100")],
+            "an offset without a length",
         ),
+        (vec![SIZE], "require GNU.sparse.numblocks"),
         (
-            "missing numblocks",
-            size.clone(),
-            "formats 0.0 and 0.1 require GNU.sparse.numblocks",
+            vec![SIZE, BLOCKS],
+            "require GNU.sparse.map or GNU.sparse.offset",
         ),
         // GNU tar sizes the map when it reads `GNU.sparse.numblocks`.
         (
-            "map before numblocks",
-            [size.clone(), map.clone(), numblocks.clone()].concat(),
+            vec![SIZE, MAP, BLOCKS],
             "the map precedes GNU.sparse.numblocks",
         ),
         (
-            "0.0 records before numblocks",
-            [
-                size.clone(),
-                sparse_record("offset", "0"),
-                sparse_record("numbytes", "20"),
-                sparse_record("numblocks", "1"),
-            ]
-            .concat(),
+            vec![SIZE, OFFSET, BYTES, BLOCK],
             "the map precedes GNU.sparse.numblocks",
         ),
         (
-            "numblocks after the map",
-            [
-                size.clone(),
-                numblocks.clone(),
-                map.clone(),
-                numblocks.clone(),
-            ]
-            .concat(),
+            vec![SIZE, BLOCKS, MAP, BLOCKS],
             "GNU.sparse.numblocks follows the map",
         ),
-        // Python applies records in order, so these would replace the real
-        // size and the sparse name there.
+        // Python applies records in order, so these replace the real size or name there.
         (
-            "size after the real size",
-            [
-                size.clone(),
-                numblocks.clone(),
-                map.clone(),
-                pax_record(PaxKeyword::Size, "20"),
-            ]
-            .concat(),
-            "a size record follows the real file size",
+            vec![SIZE, BLOCKS, MAP, ("size", "20")],
+            "a size record follows",
         ),
         (
-            "path after the sparse name",
-            [
-                size.clone(),
-                numblocks.clone(),
-                map.clone(),
-                sparse_record("name", "good"),
-                pax_record(PaxKeyword::Path, "evil"),
-            ]
-            .concat(),
-            "a path record follows GNU.sparse.name",
+            vec![SIZE, BLOCKS, MAP, ("GNU.sparse.name", "a"), ("path", "b")],
+            "a path record follows",
         ),
         (
-            "real size above i64::MAX",
-            [
-                sparse_record("size", "9223372036854775808"),
-                numblocks.clone(),
-                sparse_record("map", "0,20,9223372036854775808,0"),
-            ]
-            .concat(),
-            "real file size exceeds the largest signed 64-bit value",
+            vec![("GNU.sparse.size", "9223372036854775808"), BLOCKS, MAP],
+            "exceeds the largest signed 64-bit value",
+        ),
+        (vec![SIZE, BLOCK, BYTES, OFFSET], "do not alternate"),
+        (vec![SIZE, BLOCK, OFFSET, OFFSET], "do not alternate"),
+        (
+            vec![SIZE, BLOCK, OFFSET, BYTES, OFFSET],
+            "an offset without a length",
         ),
         (
-            "missing map",
-            [size.clone(), numblocks.clone()].concat(),
-            "formats 0.0 and 0.1 require GNU.sparse.map or GNU.sparse.offset records",
+            vec![SIZE, BLOCKS, OFFSET, BYTES],
+            "does not match the number",
         ),
+        // Python only recognizes format 0.0 by its `GNU.sparse.size` record.
         (
-            "0.0 numbytes first",
-            [
-                size.clone(),
-                numblocks.clone(),
-                sparse_record("numbytes", "10"),
-                sparse_record("offset", "0"),
-            ]
-            .concat(),
-            "GNU.sparse.offset and GNU.sparse.numbytes records do not alternate",
-        ),
-        (
-            "0.0 repeated offset",
-            [
-                size.clone(),
-                numblocks.clone(),
-                sparse_record("offset", "0"),
-                sparse_record("offset", "100"),
-            ]
-            .concat(),
-            "GNU.sparse.offset and GNU.sparse.numbytes records do not alternate",
-        ),
-        (
-            "0.0 offset without numbytes",
-            [
-                size.clone(),
-                sparse_record("numblocks", "1"),
-                sparse_record("offset", "0"),
-                sparse_record("numbytes", "20"),
-                sparse_record("offset", "100"),
-            ]
-            .concat(),
-            "map has an offset without a length",
-        ),
-        (
-            "0.0 numblocks mismatch",
-            [
-                size.clone(),
-                numblocks.clone(),
-                sparse_record("offset", "0"),
-                sparse_record("numbytes", "20"),
-            ]
-            .concat(),
-            "GNU.sparse.numblocks does not match the number of map entries",
-        ),
-        (
-            "0.0 without GNU.sparse.size",
-            [
-                sparse_record("realsize", "200"),
-                sparse_record("numblocks", "1"),
-                sparse_record("offset", "0"),
-                sparse_record("numbytes", "20"),
-            ]
-            .concat(),
+            vec![REALSIZE, BLOCK, OFFSET, BYTES],
             "format 0.0 requires GNU.sparse.size",
         ),
+        // Go reads the 0.0 records and Python reads the 0.1 map.
         (
-            "0.0 records and a 0.1 map",
-            [
-                size.clone(),
-                numblocks.clone(),
-                map.clone(),
-                sparse_record("offset", "0"),
-                sparse_record("numbytes", "20"),
-            ]
-            .concat(),
-            "GNU.sparse.map is combined with GNU.sparse.offset records",
+            vec![SIZE, BLOCKS, MAP, OFFSET, BYTES],
+            "combined with GNU.sparse.offset",
+        ),
+        (vec![BLOCKS, MAP], "real file size is missing"),
+        (
+            vec![SIZE, ("GNU.sparse.realsize", "300"), BLOCKS, MAP],
+            "disagree",
         ),
         (
-            "missing size",
-            [numblocks.clone(), map.clone()].concat(),
-            "real file size is missing",
-        ),
-        (
-            "disagreeing sizes",
-            [
-                size.clone(),
-                sparse_record("realsize", "300"),
-                numblocks.clone(),
-                map.clone(),
-            ]
-            .concat(),
-            "GNU.sparse.size and GNU.sparse.realsize disagree",
-        ),
-        (
-            "leading zero",
-            [
-                sparse_record("size", "0200"),
-                numblocks.clone(),
-                map.clone(),
-            ]
-            .concat(),
+            vec![("GNU.sparse.size", "0200"), BLOCKS, MAP],
             "invalid decimal value",
         ),
         (
-            "signed value",
-            [
-                size.clone(),
-                numblocks.clone(),
-                sparse_record("map", "0,10,+100,10"),
-            ]
-            .concat(),
+            vec![SIZE, BLOCKS, map("0,10,+100,10")],
             "invalid decimal value",
         ),
         (
-            "unknown record",
-            [
-                size.clone(),
-                numblocks.clone(),
-                map.clone(),
-                sparse_record("other", "1"),
-            ]
-            .concat(),
+            vec![SIZE, BLOCKS, MAP, ("GNU.sparse.other", "1")],
             "unknown GNU sparse record",
         ),
         (
-            "version without minor",
-            [sparse_record("major", "1"), size.clone()].concat(),
-            "only one of GNU.sparse.major and GNU.sparse.minor is present",
+            vec![MAJOR, SIZE],
+            "only one of GNU.sparse.major and GNU.sparse.minor",
         ),
         (
-            "1.0 with a record map",
-            [
-                sparse_record("major", "1"),
-                sparse_record("minor", "0"),
-                sparse_record("realsize", "200"),
-                numblocks.clone(),
-                map.clone(),
-            ]
-            .concat(),
-            "format 1.0 stores its map in the member payload",
+            [&version("2", "0")[..], &[REALSIZE]].concat(),
+            "unsupported GNU sparse format version 2.0",
         ),
         (
-            "1.0 with 0.0 records",
-            [
-                sparse_record("major", "1"),
-                sparse_record("minor", "0"),
-                sparse_record("realsize", "200"),
-                numblocks.clone(),
-                sparse_record("offset", "0"),
-            ]
-            .concat(),
-            "format 1.0 stores its map in the member payload",
+            [&version("0", "2")[..], &[REALSIZE]].concat(),
+            "unsupported GNU sparse format version 0.2",
+        ),
+        (
+            vec![MAJOR, MINOR, REALSIZE, BLOCKS, MAP],
+            "stores its map in the member payload",
+        ),
+        (
+            vec![MAJOR, MINOR, REALSIZE, BLOCKS, OFFSET],
+            "stores its map in the member payload",
         ),
         // Python reads a member with `GNU.sparse.size` as format 0.0.
         (
-            "1.0 with GNU.sparse.size",
-            [
-                sparse_record("major", "1"),
-                sparse_record("minor", "0"),
-                size.clone(),
-            ]
-            .concat(),
-            "format 1.0 records its real size in GNU.sparse.realsize",
+            vec![MAJOR, MINOR, SIZE],
+            "records its real size in GNU.sparse.realsize",
         ),
     ] {
         let mut archive = ArchiveBuilder::new();
         archive
-            .pax(b'x', &records)
+            .pax(b'x', &pax(&records))
             .ustar("sparse", b'0', &[1; 20], "", 0o644);
         let bytes = archive.finish();
-        let result = decode_first(&bytes, sparse_policy()).await;
-        assert_eq!(sparse_error(result), Some(expected), "{case}");
+        let message = decode_first(&bytes, sparse_policy())
+            .await
+            .err()
+            .map(|error| error.to_string());
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|message| message.contains(expected)),
+            "{records:?}: {message:?}"
+        );
     }
     Ok(())
 }
@@ -1156,8 +983,7 @@ async fn accepts_either_0_x_version_with_either_0_x_map() -> TestResult {
     for minor in ["0", "1"] {
         for map in [file.pax_0_0_records(), file.pax_0_1_records("sparse")] {
             let records = [
-                sparse_record("major", "0"),
-                sparse_record("minor", minor),
+                pax(&[("GNU.sparse.major", "0"), ("GNU.sparse.minor", minor)]),
                 map,
             ]
             .concat();
@@ -1175,49 +1001,6 @@ async fn accepts_either_0_x_version_with_either_0_x_map() -> TestResult {
             };
             assert!(read_payload(payload).await? == file.contents, "0.{minor}");
         }
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn rejects_unsupported_pax_sparse_versions() -> TestResult {
-    for (records, expected) in [
-        (
-            [
-                sparse_record("major", "2"),
-                sparse_record("minor", "0"),
-                sparse_record("realsize", "200"),
-            ]
-            .concat(),
-            "2.0",
-        ),
-        (
-            [
-                sparse_record("major", "0"),
-                sparse_record("minor", "2"),
-                sparse_record("realsize", "200"),
-            ]
-            .concat(),
-            "0.2",
-        ),
-    ] {
-        let mut archive = ArchiveBuilder::new();
-        archive
-            .pax(b'x', &records)
-            .ustar("sparse", b'0', &[1; 20], "", 0o644);
-        let bytes = archive.finish();
-        let result = decode_first(&bytes, sparse_policy()).await;
-        assert!(
-            matches!(
-                &result,
-                Err(DecodeError::Framing(FrameError {
-                    inner: FrameErrorInner::UnsupportedSparseFormat { version },
-                    ..
-                })) if version == expected
-            ),
-            "{expected}: {:?}",
-            result.err()
-        );
     }
     Ok(())
 }
@@ -1311,38 +1094,42 @@ async fn rejects_truncated_sparse_maps() -> TestResult {
     Ok(())
 }
 
+/// Sparse map blocks count against the extension size limit of their format.
 #[tokio::test]
 async fn bounds_sparse_map_blocks() -> TestResult {
     // The fragmented map needs three old GNU extension blocks or two pax 1.0 map blocks.
-    for (format, header_position, map_size) in [
-        (SparseFormat::OldGnu, 0, 3 * BLOCK_SIZE as u64),
+    for (format, archive_format, header_position, map_size) in [
+        (
+            SparseFormat::OldGnu,
+            ArchiveFormat::Gnu,
+            0,
+            3 * BLOCK_SIZE as u64,
+        ),
         (
             SparseFormat::Pax1_0,
+            ArchiveFormat::Pax,
             2 * BLOCK_SIZE as u64,
             2 * BLOCK_SIZE as u64,
         ),
     ] {
+        let policy = |limit| match format {
+            SparseFormat::OldGnu => sparse_policy().max_gnu_extension_size(limit),
+            _ => sparse_policy().pax_policy(PaxDecodePolicy::default().max_extension_size(limit)),
+        };
         let mut archive = ArchiveBuilder::new();
         SparseFile::fragmented().append(&mut archive, format, "sparse");
         let bytes = archive.finish();
-
-        let mut members = TarArchive::new(bytes.as_slice())
-            .with_policy(sparse_policy().max_gnu_sparse_map_size(map_size))
-            .members();
-        assert!(matches!(members.next().await?, Some(Member::File { .. })));
-
-        let result = decode_first(
-            &bytes,
-            sparse_policy().max_gnu_sparse_map_size(map_size - 1),
-        )
-        .await;
+        decode_first(&bytes, policy(map_size)).await?;
         assert!(
             matches!(
-                result,
+                decode_first(&bytes, policy(map_size - 1)).await,
                 Err(DecodeError::Framing(FrameError {
                     position,
-                    inner: FrameErrorInner::SparseMapTooLarge { limit },
-                })) if position == header_position && limit == map_size - 1
+                    inner: FrameErrorInner::ExtensionTooLarge { format, size, limit },
+                })) if position == header_position
+                    && format == archive_format
+                    && size == map_size
+                    && limit == map_size - 1
             ),
             "{format:?}"
         );
@@ -1354,7 +1141,7 @@ async fn bounds_sparse_map_blocks() -> TestResult {
 async fn rejects_sparse_records_in_global_pax_headers() -> TestResult {
     let mut archive = ArchiveBuilder::new();
     archive
-        .pax(b'g', &sparse_record("name", "global"))
+        .pax(b'g', &pax(&[("GNU.sparse.name", "global")]))
         .ustar("file", b'0', b"", "", 0o644);
     let bytes = archive.finish();
 

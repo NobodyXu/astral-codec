@@ -186,12 +186,6 @@ pub enum FrameErrorInner {
         /// The declared or inferred sparse format version.
         version: String,
     },
-    /// A GNU sparse map occupies more blocks than the configured limit.
-    #[error("GNU sparse map exceeds configured limit of {limit} bytes")]
-    SparseMapTooLarge {
-        /// The configured maximum sparse map size.
-        limit: u64,
-    },
     /// A pax record removed metadata required to interpret a member.
     #[error("pax metadata {keyword:?} deletes a required member field")]
     DeletedPaxRecord {

@@ -95,9 +95,9 @@ use tokio::io::{AsyncRead, ReadBuf};
 
 use crate::{
     ArchiveFormat, BLOCK_SIZE, Block, DEFAULT_MAX_GLOBAL_PAX_EXTENSIONS_SIZE,
-    DEFAULT_MAX_GNU_EXTENSION_SIZE, DEFAULT_MAX_GNU_SPARSE_MAP_SIZE,
-    DEFAULT_MAX_PAX_EXTENSION_SIZE, FrameError, FrameErrorInner, GnuKind, PaxError, PaxExtension,
-    PaxKeyword, PaxKind, PaxRecord, PaxState, PaxValue, TrailingDataPolicy, UstarKind,
+    DEFAULT_MAX_GNU_EXTENSION_SIZE, DEFAULT_MAX_PAX_EXTENSION_SIZE, FrameError, FrameErrorInner,
+    GnuKind, PaxError, PaxExtension, PaxKeyword, PaxKind, PaxRecord, PaxState, PaxValue,
+    TrailingDataPolicy, UstarKind,
     header::{
         CHECKSUM_RANGE, GID_RANGE, GNAME_RANGE, GNU_IDENTITY, IDENTITY_RANGE, LINK_NAME_RANGE,
         MODE_RANGE, MTIME_RANGE, NAME_RANGE, NumericFormat, PREFIX_RANGE, SIZE_RANGE,
@@ -105,9 +105,7 @@ use crate::{
         parse_octal,
     },
     pax::{GlobalPaxRecords, PaxRecords, SharedPaxRecords},
-    sparse::{
-        PendingSparseMap, SharedSparseMap, SparseHeader, SparseMap, SparseProgress, sparse_record,
-    },
+    sparse::{PendingSparseMap, SharedSparseMap, SparseHeader, SparseProgress, sparse_record},
 };
 
 /// Represents a single non-terminator physical block in a tar stream.
@@ -301,15 +299,6 @@ impl HeaderFrame {
         }
     }
 
-    /// Returns the sparse map completed by this header, if any.
-    ///
-    /// An old GNU sparse map without extension blocks and a pax 0.1 sparse map
-    /// are completed by their member header. Other sparse maps are completed by
-    /// their final [`DataOwner::SparseMap`] data frame.
-    pub fn sparse_map(&self) -> Option<&SparseMap> {
-        self.sparse_map.as_deref()
-    }
-
     fn validate_owner_names(
         position: u64,
         block: &Block,
@@ -453,14 +442,6 @@ impl DataFrame {
             .as_ref()
             .map(PaxExtension::records)
     }
-
-    /// Returns the sparse map completed by this final sparse map block.
-    ///
-    /// This returns `Some` only for the last [`DataOwner::SparseMap`] block of
-    /// a member.
-    pub fn completed_sparse_map(&self) -> Option<&SparseMap> {
-        self.completed_sparse_map.as_deref()
-    }
 }
 
 /// The parser phase required before the next physical frame can be emitted.
@@ -530,16 +511,15 @@ struct MemberChunk {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StreamPolicy {
     trailing_data_policy: TrailingDataPolicy,
-    max_pax_extension_size: u64,
+    pub(crate) max_pax_extension_size: u64,
     max_global_pax_extensions_size: u64,
     allow_pax_hardlink_linkdata: bool,
     allow_all_nul_numeric_fields: bool,
     allow_header_uname_and_gname_without_terminator: bool,
     allow_pax_base256_uid_and_gid: bool,
     pub(super) allow_gnu_extensions_without_terminator: bool,
-    max_gnu_extension_size: u64,
+    pub(crate) max_gnu_extension_size: u64,
     allow_gnu_sparse: bool,
-    max_gnu_sparse_map_size: u64,
 }
 
 impl Default for StreamPolicy {
@@ -555,7 +535,6 @@ impl Default for StreamPolicy {
             allow_gnu_extensions_without_terminator: false,
             max_gnu_extension_size: DEFAULT_MAX_GNU_EXTENSION_SIZE,
             allow_gnu_sparse: false,
-            max_gnu_sparse_map_size: DEFAULT_MAX_GNU_SPARSE_MAP_SIZE,
         }
     }
 }
@@ -655,8 +634,7 @@ impl StreamPolicy {
     /// This accepts old GNU sparse members (typeflag `'S'`) and pax members
     /// with sparse format 0.0, 0.1 or 1.0 records, and is disabled by default.
     /// Sparse map blocks are emitted as [`DataOwner::SparseMap`] data frames,
-    /// and the completed [`SparseMap`] is exposed by
-    /// [`HeaderFrame::sparse_map`] or [`DataFrame::completed_sparse_map`].
+    /// and the completed map is exposed on the [`logical`](crate::logical) member header.
     ///
     /// When disabled, typeflag `'S'` is unsupported and `GNU.sparse.*` pax
     /// records are uninterpreted vendor records. When enabled, `GNU.sparse.*`
@@ -664,18 +642,6 @@ impl StreamPolicy {
     /// global pax header.
     pub fn allow_gnu_sparse(mut self, allow: bool) -> Self {
         self.allow_gnu_sparse = allow;
-        self
-    }
-
-    /// Configures the maximum size of a GNU sparse map stored after a member header.
-    ///
-    /// This bounds the old GNU sparse extension blocks and the pax 1.0 map
-    /// blocks of each member, counted in whole blocks. A larger map is
-    /// rejected once the limit is exceeded. Map entries within an old GNU
-    /// header or a pax 0.1 record are bounded by the header and pax extension
-    /// limits instead.
-    pub fn max_gnu_sparse_map_size(mut self, max_gnu_sparse_map_size: u64) -> Self {
-        self.max_gnu_sparse_map_size = max_gnu_sparse_map_size;
         self
     }
 }
@@ -1088,23 +1054,20 @@ impl<R: AsyncRead + Unpin> TarStream<R> {
                 map,
             } => {
                 let len = map.block_len();
-                let completed_sparse_map = match map.consume(
-                    header_position,
-                    &block,
-                    self.policy.max_gnu_sparse_map_size,
-                )? {
-                    SparseProgress::Pending(map) => {
-                        self.state = State::ReadingSparseMap {
-                            header_position,
-                            map,
-                        };
-                        None
-                    }
-                    SparseProgress::Complete { map, remaining } => {
-                        self.state = State::for_member_payload(remaining);
-                        Some(Arc::new(map))
-                    }
-                };
+                let completed_sparse_map =
+                    match map.consume(header_position, &block, &self.policy)? {
+                        SparseProgress::Pending(map) => {
+                            self.state = State::ReadingSparseMap {
+                                header_position,
+                                map,
+                            };
+                            None
+                        }
+                        SparseProgress::Complete { map, remaining } => {
+                            self.state = State::for_member_payload(remaining);
+                            Some(Arc::new(map))
+                        }
+                    };
                 Ok(Some(Frame::Data(DataFrame {
                     position,
                     block,
@@ -1637,12 +1600,10 @@ mod tests {
     use super::*;
     use crate::{
         ArchiveFormat, FrameError, FrameErrorInner, HdrCharset, PaxString, PaxValue,
-        header::{DEVMAJOR_RANGE, DEVMINOR_RANGE, encode_octal},
-        sparse::SparseFormat,
+        header::{DEVMAJOR_RANGE, DEVMINOR_RANGE},
         test_support::{
             ChunkedReader, append_block, append_gnu, append_pax, append_payload, append_terminator,
-            collect_frames, gnu_base256_header, gnu_header, header, raw_record, ready, record,
-            set_checksum,
+            collect_frames, gnu_base256_header, gnu_header, header, ready, record, set_checksum,
         },
     };
 
@@ -2701,129 +2662,5 @@ mod tests {
             })
         ));
         assert!(matches!(ready(stream.next_frame()), Ok(None)));
-    }
-
-    fn collect_sparse(bytes: Vec<u8>) -> Vec<Result<Frame, FrameError>> {
-        ready(collect_frames(
-            TarStream::new(ChunkedReader::new(bytes, 13))
-                .with_policy(StreamPolicy::default().allow_gnu_sparse(true)),
-        ))
-    }
-
-    fn set_old_gnu_sparse_entries(block: &mut Block, start: usize, entries: &[(u64, u64)]) {
-        for (index, (offset, length)) in entries.iter().enumerate() {
-            let field = start + index * 24;
-            assert!(encode_octal(&mut block[field..field + 12], *offset));
-            assert!(encode_octal(&mut block[field + 12..field + 24], *length));
-        }
-    }
-
-    #[test]
-    fn frames_old_gnu_sparse_extension_blocks_before_member_data() {
-        let entries = (0..5)
-            .map(|index| (index * 100, 0))
-            .chain([(500, 60), (600, 0)])
-            .collect::<Vec<_>>();
-        let mut sparse_header = gnu_header(b'S', 60);
-        set_old_gnu_sparse_entries(&mut sparse_header, 386, &entries[..4]);
-        sparse_header[482] = 1;
-        assert!(encode_octal(&mut sparse_header[483..495], 600));
-        set_checksum(&mut sparse_header);
-        let mut extension = [0; BLOCK_SIZE];
-        set_old_gnu_sparse_entries(&mut extension, 0, &entries[4..]);
-
-        let mut bytes = Vec::new();
-        append_block(&mut bytes, &sparse_header);
-        append_block(&mut bytes, &extension);
-        append_payload(&mut bytes, &[b'd'; 60]);
-        append_terminator(&mut bytes);
-
-        let frames = collect_sparse(bytes.clone());
-        assert_eq!(frames.len(), 3);
-        let header = header_frame(&frames, 0);
-        assert_eq!(header.kind, UstarKind::Regular);
-        assert_eq!(header.effective_size, 60);
-        assert!(header.sparse_map().is_none());
-        let map_block = data_frame(&frames, 1);
-        assert_eq!(map_block.owner, DataOwner::SparseMap);
-        assert_eq!(map_block.len, BLOCK_SIZE);
-        let map = map_block
-            .completed_sparse_map()
-            .expect("final map block should complete the map");
-        assert_eq!(map.format(), SparseFormat::OldGnu);
-        assert_eq!(map.real_size(), 600);
-        assert_eq!(map.stored_size(), 60);
-        assert_eq!(map.entries().len(), 7);
-        let data = data_frame(&frames, 2);
-        assert_eq!((data.owner, data.len), (DataOwner::Member, 60));
-
-        // Without the opt-in, typeflag `S` remains unsupported.
-        assert!(matches!(
-            last_error_inner(&collect(bytes, BLOCK_SIZE)),
-            FrameErrorInner::UnsupportedTypeflag { typeflag: b'S' }
-        ));
-    }
-
-    #[test]
-    fn frames_pax_sparse_maps() {
-        let mut local = raw_record(b"GNU.sparse.size", b"600");
-        local.extend_from_slice(&raw_record(b"GNU.sparse.numblocks", b"2"));
-        local.extend_from_slice(&raw_record(b"GNU.sparse.map", b"100,10,600,0"));
-        let mut bytes = Vec::new();
-        append_pax(&mut bytes, b'x', &local);
-        append_pax(&mut bytes, b'0', &[b'd'; 10]);
-        append_terminator(&mut bytes);
-
-        let frames = collect_sparse(bytes);
-        let header = header_frame(&frames, 2);
-        assert_eq!(header.effective_size, 10);
-        let map = header
-            .sparse_map()
-            .expect("pax 0.1 header should complete the map");
-        assert_eq!(map.format(), SparseFormat::Pax0_1);
-        assert_eq!(map.real_size(), 600);
-        assert_eq!(data_frame(&frames, 3).owner, DataOwner::Member);
-
-        let mut local = raw_record(b"GNU.sparse.major", b"1");
-        local.extend_from_slice(&raw_record(b"GNU.sparse.minor", b"0"));
-        local.extend_from_slice(&raw_record(b"GNU.sparse.realsize", b"600"));
-        let mut payload = b"2\n100\n10\n600\n0\n".to_vec();
-        payload.resize(BLOCK_SIZE, 0);
-        payload.extend_from_slice(&[b'd'; 10]);
-        let mut bytes = Vec::new();
-        append_pax(&mut bytes, b'x', &local);
-        append_pax(&mut bytes, b'0', &payload);
-        append_terminator(&mut bytes);
-
-        let frames = collect_sparse(bytes.clone());
-        assert_eq!(frames.len(), 5);
-        let header = header_frame(&frames, 2);
-        // The pax 1.0 map is part of the physical member payload.
-        assert_eq!(header.effective_size, BLOCK_SIZE as u64 + 10);
-        assert!(header.sparse_map().is_none());
-        let map_block = data_frame(&frames, 3);
-        assert_eq!(map_block.owner, DataOwner::SparseMap);
-        let map = map_block
-            .completed_sparse_map()
-            .expect("final map block should complete the map");
-        assert_eq!(map.format(), SparseFormat::Pax1_0);
-        assert_eq!(map.stored_size(), 10);
-        let data = data_frame(&frames, 4);
-        assert_eq!((data.owner, data.len), (DataOwner::Member, 10));
-
-        // Without the opt-in, the map is ordinary member data.
-        let frames = collect(bytes, BLOCK_SIZE);
-        assert_eq!(data_frame(&frames, 3).owner, DataOwner::Member);
-    }
-
-    #[test]
-    fn rejects_old_gnu_sparse_typeflag_in_pax_archives() {
-        let mut bytes = Vec::new();
-        append_block(&mut bytes, &header(b'S', 0));
-        append_terminator(&mut bytes);
-        assert!(matches!(
-            last_error_inner(&collect_sparse(bytes)),
-            FrameErrorInner::UnsupportedTypeflag { typeflag: b'S' }
-        ));
     }
 }

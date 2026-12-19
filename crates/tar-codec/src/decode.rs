@@ -26,7 +26,7 @@ use tokio::io::AsyncRead;
 
 pub use tar_framing::{
     DEFAULT_MAX_GLOBAL_PAX_EXTENSIONS_SIZE, DEFAULT_MAX_GNU_EXTENSION_SIZE,
-    DEFAULT_MAX_GNU_SPARSE_MAP_SIZE, DEFAULT_MAX_PAX_EXTENSION_SIZE, TrailingDataPolicy,
+    DEFAULT_MAX_PAX_EXTENSION_SIZE, TrailingDataPolicy,
 };
 
 /// This type reads one structurally valid pax or GNU tar archive in one pass.
@@ -78,8 +78,7 @@ impl<R> TarArchive<R> {
             .allow_gnu_extensions_without_terminator(policy.allow_gnu_extensions_without_terminator)
             .allow_pax_base256_uid_and_gid(policy.pax_policy.allow_base256_uid_and_gid)
             .max_gnu_extension_size(policy.max_gnu_extension_size)
-            .allow_gnu_sparse(policy.allow_gnu_sparse)
-            .max_gnu_sparse_map_size(policy.max_gnu_sparse_map_size);
+            .allow_gnu_sparse(policy.allow_gnu_sparse);
         self.reader = self.reader.with_policy(stream_policy);
         self.policy = policy;
         self
@@ -99,7 +98,6 @@ pub struct DecodePolicy {
     allow_gnu_extensions_without_terminator: bool,
     max_gnu_extension_size: u64,
     allow_gnu_sparse: bool,
-    max_gnu_sparse_map_size: u64,
     pax_policy: PaxDecodePolicy,
 }
 
@@ -183,7 +181,6 @@ impl Default for DecodePolicy {
             allow_gnu_extensions_without_terminator: false,
             max_gnu_extension_size: DEFAULT_MAX_GNU_EXTENSION_SIZE,
             allow_gnu_sparse: false,
-            max_gnu_sparse_map_size: DEFAULT_MAX_GNU_SPARSE_MAP_SIZE,
             pax_policy: PaxDecodePolicy::default(),
         }
     }
@@ -270,8 +267,17 @@ impl DecodePolicy {
     /// A decoded sparse file's payload yields its expanded contents, with
     /// zero bytes for each hole, and its size is the expanded size. For pax
     /// sparse members, `GNU.sparse.name` takes precedence over `path`.
+    ///
+    /// Sparse members that GNU tar, Go and Python read differently are
+    /// rejected. This includes some members that GNU tar writes: a `path`
+    /// record after `GNU.sparse.name` (GNU tar writes one for a non-ASCII
+    /// name in format 0.1 or 1.0, and for a long name in format 0.1), and a `size` record after the real
+    /// size (GNU tar writes one when the stored data exceeds 8 GiB).
     /// The `GNU.sparse.*` records that describe a sparse member are interpreted
     /// rather than subject to [`PaxDecodePolicy::vendor_extension_policy`].
+    /// Old GNU sparse extension blocks count against
+    /// [`Self::max_gnu_extension_size`], and a pax 1.0 map against
+    /// [`PaxDecodePolicy::max_extension_size`].
     ///
     /// This is **disabled by default**, because the expanded size is not
     /// bounded by the archive size: a small archive can describe an
@@ -279,17 +285,6 @@ impl DecodePolicy {
     /// rejected and `GNU.sparse.*` records are uninterpreted vendor records.
     pub fn allow_gnu_sparse(mut self, allow: bool) -> Self {
         self.allow_gnu_sparse = allow;
-        self
-    }
-
-    /// Configures the maximum size of the GNU sparse map blocks of one member.
-    ///
-    /// This bounds the old GNU sparse extension blocks and the pax 1.0 map
-    /// at the start of a member payload, counted in whole blocks. The default
-    /// is [`DEFAULT_MAX_GNU_SPARSE_MAP_SIZE`]. It has no effect unless
-    /// [`Self::allow_gnu_sparse`] is enabled.
-    pub fn max_gnu_sparse_map_size(mut self, max_gnu_sparse_map_size: u64) -> Self {
-        self.max_gnu_sparse_map_size = max_gnu_sparse_map_size;
         self
     }
 

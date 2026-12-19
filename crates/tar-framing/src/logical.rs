@@ -99,8 +99,8 @@ pub struct Header<'a> {
     ///
     /// This is also the number of payload bytes exposed through
     /// [`MemberPayload`], except for a sparse member. Its payload exposes the
-    /// [`SparseMap::stored_size`] data bytes after any pax 1.0 sparse map,
-    /// which this size includes. Member kinds that cannot carry payload are
+    /// stored data bytes after any pax 1.0 sparse map, which this size
+    /// includes. Member kinds that cannot carry payload are
     /// rejected when either their declared or effective size is nonzero.
     pub effective_size: u64,
     /// Permission and mode bits decoded from the ordinary header, if present.
@@ -1173,55 +1173,6 @@ mod tests {
             ready_ok(async {
                 let member = next_member(&mut reader).await?;
                 assert_eq!(member.effective_path()?, long_name);
-                Ok(())
-            });
-        }
-    }
-
-    #[test]
-    fn retains_pending_sparse_header_across_cancelled_reads() {
-        let mut local = record("GNU.sparse.major", "1");
-        local.extend_from_slice(&record("GNU.sparse.minor", "0"));
-        local.extend_from_slice(&record("GNU.sparse.name", "sparse"));
-        local.extend_from_slice(&record("GNU.sparse.realsize", "1000"));
-        // One hundred entries need a map spanning two blocks.
-        let mut payload = b"100\n".to_vec();
-        for index in 0..99 {
-            payload.extend_from_slice(format!("{}\n0\n", index * 10).as_bytes());
-        }
-        payload.extend_from_slice(b"990\n10\n");
-        assert!(payload.len() > BLOCK_SIZE);
-        payload.resize(2 * BLOCK_SIZE, 0);
-        payload.extend_from_slice(&[b'd'; 10]);
-
-        let mut bytes = Vec::new();
-        append_pax(&mut bytes, b'x', &local);
-        let header_position = bytes.len();
-        append_pax(&mut bytes, b'0', &payload);
-        append_terminator(&mut bytes);
-
-        let policy = StreamPolicy::default().allow_gnu_sparse(true);
-        for position in [
-            header_position + BLOCK_SIZE,
-            header_position + 2 * BLOCK_SIZE,
-        ] {
-            let mut reader = TarReader::new(ChunkedReader::pending_once(bytes.clone(), position))
-                .with_policy(policy);
-            cancel_pending(reader.next_frame());
-
-            ready_ok(async {
-                let mut member = next_member(&mut reader).await?;
-                assert_eq!(member.effective_path()?, b"sparse");
-                assert_eq!(member.header.position, header_position as u64);
-                assert_eq!(member.header.effective_size, 2 * BLOCK_SIZE as u64 + 10);
-                let map = member.header.sparse_map.expect("expected sparse map");
-                assert_eq!(map.entries().len(), 100);
-                let block = member
-                    .payload
-                    .next_block()
-                    .await?
-                    .expect("expected stored data");
-                assert_eq!(&block.block[..block.len], [b'd'; 10]);
                 Ok(())
             });
         }

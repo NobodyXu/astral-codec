@@ -189,11 +189,6 @@ pub const DEFAULT_MAX_GLOBAL_PAX_EXTENSIONS_SIZE: u64 = 4 * DEFAULT_MAX_PAX_EXTE
 /// This is 128 KiB.
 pub const DEFAULT_MAX_GNU_EXTENSION_SIZE: u64 = 128 * 1024;
 
-/// The default maximum size in bytes of the GNU sparse map blocks of one member.
-///
-/// This is 256 KiB.
-pub const DEFAULT_MAX_GNU_SPARSE_MAP_SIZE: u64 = 256 * 1024;
-
 /// A single tar block.
 pub type Block = [u8; BLOCK_SIZE];
 
