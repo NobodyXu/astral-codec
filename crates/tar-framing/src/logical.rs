@@ -98,11 +98,10 @@ pub struct Header<'a> {
     /// The size after applying applicable pax `size` records.
     ///
     /// This is also the number of payload bytes exposed through
-    /// [`MemberPayload`]. Member kinds that cannot carry payload are rejected
-    /// when either their declared or effective size is nonzero.
-    ///
-    /// For a sparse member, this is [`SparseMap::stored_size`]: the stored
-    /// data bytes, excluding any sparse map in the physical payload.
+    /// [`MemberPayload`], except for a sparse member. Its payload exposes the
+    /// [`SparseMap::stored_size`] data bytes after any pax 1.0 sparse map,
+    /// which this size includes. Member kinds that cannot carry payload are
+    /// rejected when either their declared or effective size is nonzero.
     pub effective_size: u64,
     /// Permission and mode bits decoded from the ordinary header, if present.
     ///
@@ -397,7 +396,7 @@ impl HeaderStorage {
             format: frame.format,
             kind: frame.kind,
             declared_size: frame.declared_size,
-            effective_size: sparse_map.map_or(frame.effective_size, SparseMap::stored_size),
+            effective_size: frame.effective_size,
             mode: frame.mode,
             uid: frame.uid,
             gid: frame.gid,
@@ -1185,14 +1184,15 @@ mod tests {
         local.extend_from_slice(&record("GNU.sparse.minor", "0"));
         local.extend_from_slice(&record("GNU.sparse.name", "sparse"));
         local.extend_from_slice(&record("GNU.sparse.realsize", "1000"));
-        // One hundred one-byte regions need a map spanning two blocks.
+        // One hundred entries need a map spanning two blocks.
         let mut payload = b"100\n".to_vec();
-        for index in 0..100 {
-            payload.extend_from_slice(format!("{}\n1\n", index * 10).as_bytes());
+        for index in 0..99 {
+            payload.extend_from_slice(format!("{}\n0\n", index * 10).as_bytes());
         }
+        payload.extend_from_slice(b"990\n10\n");
         assert!(payload.len() > BLOCK_SIZE);
         payload.resize(2 * BLOCK_SIZE, 0);
-        payload.extend_from_slice(&[b'd'; 100]);
+        payload.extend_from_slice(&[b'd'; 10]);
 
         let mut bytes = Vec::new();
         append_pax(&mut bytes, b'x', &local);
@@ -1213,7 +1213,7 @@ mod tests {
                 let mut member = next_member(&mut reader).await?;
                 assert_eq!(member.effective_path()?, b"sparse");
                 assert_eq!(member.header.position, header_position as u64);
-                assert_eq!(member.header.effective_size, 100);
+                assert_eq!(member.header.effective_size, 2 * BLOCK_SIZE as u64 + 10);
                 let map = member.header.sparse_map.expect("expected sparse map");
                 assert_eq!(map.entries().len(), 100);
                 let block = member
@@ -1221,7 +1221,7 @@ mod tests {
                     .next_block()
                     .await?
                     .expect("expected stored data");
-                assert_eq!(&block.block[..block.len], [b'd'; 100]);
+                assert_eq!(&block.block[..block.len], [b'd'; 10]);
                 Ok(())
             });
         }

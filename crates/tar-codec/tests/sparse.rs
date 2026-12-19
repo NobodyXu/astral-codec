@@ -11,7 +11,7 @@ use std::{
 use support::{ArchiveBuilder, ArchiveFormat, header, pax_record, raw_pax_record, set_checksum};
 use tar_codec::{
     Archive as _, DecodeError, DecodePolicy, DecodePolicyViolation, Member, MemberPayload,
-    TarArchive,
+    PaxDecodePolicy, TarArchive,
 };
 use tar_framing::{
     BLOCK_SIZE, Block, FrameError, FrameErrorInner, PaxKeyword, StreamPolicy,
@@ -74,11 +74,12 @@ impl SparseFile {
     }
 
     /// Returns a layout with leading, interior, and trailing holes, as GNU tar
-    /// writes it: the final entry is an empty region at the end of the file.
+    /// writes it: every data region but the last fills whole blocks, and the
+    /// final entry is an empty region at the end of the file.
     fn with_holes() -> Self {
         Self::new(
             20_000,
-            &[(4_096, 600), (9_000, 1), (12_288, 4_096), (20_000, 0)],
+            &[(4_096, 1_024), (9_216, 512), (12_288, 1_000), (20_000, 0)],
         )
     }
 
@@ -86,9 +87,10 @@ impl SparseFile {
     /// several pax 1.0 map blocks.
     fn fragmented() -> Self {
         let regions = (0..60)
-            .map(|index| (index * 1_000 + 500, 10))
+            .map(|index| (index * 2_048 + 1_024, 512))
+            .chain([(122_880, 0)])
             .collect::<Vec<_>>();
-        Self::new(60_000, &regions)
+        Self::new(122_880, &regions)
     }
 
     fn real_size(&self) -> u64 {
@@ -317,7 +319,7 @@ async fn decodes_sparse_files_into_their_expanded_contents() -> TestResult {
         SparseFile::with_holes(),
         SparseFile::fragmented(),
         SparseFile::new(0, &[]),
-        SparseFile::new(5_000, &[]),
+        SparseFile::new(5_000, &[(5_000, 0)]),
         SparseFile::new(700, &[(0, 700)]),
     ] {
         for format in FORMATS {
@@ -376,7 +378,7 @@ async fn decodes_bsdtar_pax_1_0_members() -> TestResult {
         40_000,
         &[
             (0, 4_096),
-            (12_288, 1_000),
+            (12_288, 1_024),
             (20_480, 4_096),
             (32_768, 7_232),
         ],
@@ -531,7 +533,8 @@ async fn exposes_sparse_maps_on_logical_members() -> TestResult {
         assert_eq!(map.format(), format);
         assert_eq!(map.real_size(), file.real_size());
         assert_eq!(map.entries(), file.entries);
-        assert_eq!(member.header.effective_size, map.stored_size());
+        // The effective size stays the physical payload size, including a pax 1.0 map.
+        assert_eq!(member.header.effective_size, member.header.declared_size);
 
         // The logical payload is the stored data, without any map blocks.
         let mut stored = Vec::new();
@@ -561,6 +564,18 @@ async fn extracts_sparse_files() -> TestResult {
             .extract_in(temp.path(), ExtractPolicy::default())
             .await?;
         assert!(std::fs::read(temp.path().join("dir/sparse"))? == file.contents);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sparse_members_satisfy_cap_size_to_ustar() -> TestResult {
+    let policy = sparse_policy().pax_policy(PaxDecodePolicy::default().cap_size_to_ustar(true));
+    for format in FORMATS {
+        let mut archive = ArchiveBuilder::new();
+        SparseFile::with_holes().append(&mut archive, format, "sparse");
+        let bytes = archive.finish();
+        decode_first(&bytes, policy.clone()).await?;
     }
     Ok(())
 }
@@ -708,30 +723,31 @@ fn gnu_vendor_record() -> Vec<u8> {
 #[tokio::test]
 async fn rejects_malformed_old_gnu_sparse_maps() -> TestResult {
     let entry = |offset, length| SparseEntry { offset, length };
-    let entries = [entry(0, 10), entry(100, 10)];
+    let entries = [entry(0, 512), entry(1_024, 512)];
     let mut extension_padding = old_gnu_extension(&entries, false);
     extension_padding[BLOCK_SIZE - 1] = 1;
-    let mut empty_then_entry = old_gnu_header("sparse", 20, 200, &entries, false);
+    let mut empty_then_entry = old_gnu_header("sparse", 1_024, 1_536, &entries, false);
     set_entries(
         &mut empty_then_entry[OLD_GNU_ENTRIES_START + 72..OLD_GNU_IS_EXTENDED_OFFSET],
-        &[entry(150, 0)],
+        &[entry(1_536, 0)],
     );
     set_checksum(&mut empty_then_entry);
-    let mut invalid_flag = old_gnu_header("sparse", 20, 200, &entries, false);
+    let mut invalid_flag = old_gnu_header("sparse", 1_024, 1_536, &entries, false);
     invalid_flag[OLD_GNU_IS_EXTENDED_OFFSET] = 2;
     set_checksum(&mut invalid_flag);
-    let mut invalid_entry = old_gnu_header("sparse", 20, 200, &entries, false);
+    let mut invalid_entry = old_gnu_header("sparse", 1_024, 1_536, &entries, false);
     invalid_entry[OLD_GNU_ENTRIES_START] = b'9';
     set_checksum(&mut invalid_entry);
+    let empty_entries = [entry(0, 0), entry(0, 0), entry(0, 0), entry(0, 0)];
 
     for (case, blocks, expected) in [
         (
             "out of order",
             vec![old_gnu_header(
                 "sparse",
-                20,
-                200,
-                &[entry(100, 10), entry(0, 10)],
+                1_024,
+                1_536,
+                &[entry(1_024, 512), entry(0, 512)],
                 false,
             )],
             "map entries are out of order or overlap",
@@ -740,27 +756,45 @@ async fn rejects_malformed_old_gnu_sparse_maps() -> TestResult {
             "overlapping",
             vec![old_gnu_header(
                 "sparse",
-                20,
-                200,
-                &[entry(0, 10), entry(5, 10)],
+                1_024,
+                1_536,
+                &[entry(0, 512), entry(256, 512)],
                 false,
             )],
             "map entries are out of order or overlap",
         ),
         (
             "beyond real size",
-            vec![old_gnu_header("sparse", 20, 105, &entries, false)],
+            vec![old_gnu_header("sparse", 1_024, 1_100, &entries, false)],
             "map entry extends beyond the real file size",
         ),
         (
             "stored size mismatch",
-            vec![old_gnu_header("sparse", 21, 200, &entries, false)],
+            vec![old_gnu_header("sparse", 1_023, 1_536, &entries, false)],
             "map entry lengths do not match the stored data size",
+        ),
+        // GNU tar reads each region from a new block, other readers do not.
+        (
+            "region after a partial block",
+            vec![old_gnu_header(
+                "sparse",
+                1_024,
+                1_536,
+                &[entry(0, 500), entry(1_012, 524)],
+                false,
+            )],
+            "a data region follows a region that ends within a block",
+        ),
+        // GNU tar extends the file only up to the end of the last entry.
+        (
+            "map ends before the real size",
+            vec![old_gnu_header("sparse", 1_024, 2_000, &entries, false)],
+            "map does not end at the real file size",
         ),
         (
             "empty entry before an extension",
             vec![
-                old_gnu_header("sparse", 20, 200, &entries, true),
+                old_gnu_header("sparse", 1_024, 1_536, &entries, true),
                 old_gnu_extension(&[], false),
             ],
             "extended map contains an empty entry",
@@ -779,23 +813,26 @@ async fn rejects_malformed_old_gnu_sparse_maps() -> TestResult {
         (
             "extension padding",
             vec![
-                old_gnu_header(
-                    "sparse",
-                    20,
-                    200,
-                    &[entry(0, 0), entry(0, 0), entry(0, 0), entry(0, 0)],
-                    true,
-                ),
+                old_gnu_header("sparse", 1_024, 1_536, &empty_entries, true),
                 extension_padding,
             ],
             "extension block padding is not NUL",
+        ),
+        // Python drops extension block entries at offset 0.
+        (
+            "extension entry at offset 0",
+            vec![
+                old_gnu_header("sparse", 1_024, 1_024, &empty_entries, true),
+                old_gnu_extension(&[entry(0, 1_024)], false),
+            ],
+            "extension block entry at offset 0",
         ),
     ] {
         let mut archive = ArchiveBuilder::new();
         for block in &blocks {
             archive.block(block);
         }
-        append_payload(&mut archive, &[1; 20]);
+        append_payload(&mut archive, &[1; 1_024]);
         let bytes = archive.finish();
         let result = decode_first(&bytes, sparse_policy()).await;
         assert_eq!(sparse_error(result), Some(expected), "{case}");
@@ -854,8 +891,71 @@ async fn rejects_malformed_pax_sparse_records() -> TestResult {
         ),
         (
             "missing numblocks",
-            [size.clone(), map.clone()].concat(),
+            size.clone(),
             "formats 0.0 and 0.1 require GNU.sparse.numblocks",
+        ),
+        // GNU tar sizes the map when it reads `GNU.sparse.numblocks`.
+        (
+            "map before numblocks",
+            [size.clone(), map.clone(), numblocks.clone()].concat(),
+            "the map precedes GNU.sparse.numblocks",
+        ),
+        (
+            "0.0 records before numblocks",
+            [
+                size.clone(),
+                sparse_record("offset", "0"),
+                sparse_record("numbytes", "20"),
+                sparse_record("numblocks", "1"),
+            ]
+            .concat(),
+            "the map precedes GNU.sparse.numblocks",
+        ),
+        (
+            "numblocks after the map",
+            [
+                size.clone(),
+                numblocks.clone(),
+                map.clone(),
+                numblocks.clone(),
+            ]
+            .concat(),
+            "GNU.sparse.numblocks follows the map",
+        ),
+        // Python applies records in order, so these would replace the real
+        // size and the sparse name there.
+        (
+            "size after the real size",
+            [
+                size.clone(),
+                numblocks.clone(),
+                map.clone(),
+                pax_record(PaxKeyword::Size, "20"),
+            ]
+            .concat(),
+            "a size record follows the real file size",
+        ),
+        (
+            "path after the sparse name",
+            [
+                size.clone(),
+                numblocks.clone(),
+                map.clone(),
+                sparse_record("name", "good"),
+                pax_record(PaxKeyword::Path, "evil"),
+            ]
+            .concat(),
+            "a path record follows GNU.sparse.name",
+        ),
+        (
+            "real size above i64::MAX",
+            [
+                sparse_record("size", "9223372036854775808"),
+                numblocks.clone(),
+                sparse_record("map", "0,20,9223372036854775808,0"),
+            ]
+            .concat(),
+            "real file size exceeds the largest signed 64-bit value",
         ),
         (
             "missing map",
@@ -987,7 +1087,8 @@ async fn rejects_malformed_pax_sparse_records() -> TestResult {
             [
                 sparse_record("major", "1"),
                 sparse_record("minor", "0"),
-                size.clone(),
+                sparse_record("realsize", "200"),
+                numblocks.clone(),
                 map.clone(),
             ]
             .concat(),
@@ -998,11 +1099,23 @@ async fn rejects_malformed_pax_sparse_records() -> TestResult {
             [
                 sparse_record("major", "1"),
                 sparse_record("minor", "0"),
-                size.clone(),
+                sparse_record("realsize", "200"),
+                numblocks.clone(),
                 sparse_record("offset", "0"),
             ]
             .concat(),
             "format 1.0 stores its map in the member payload",
+        ),
+        // Python reads a member with `GNU.sparse.size` as format 0.0.
+        (
+            "1.0 with GNU.sparse.size",
+            [
+                sparse_record("major", "1"),
+                sparse_record("minor", "0"),
+                size.clone(),
+            ]
+            .concat(),
+            "format 1.0 records its real size in GNU.sparse.realsize",
         ),
     ] {
         let mut archive = ArchiveBuilder::new();

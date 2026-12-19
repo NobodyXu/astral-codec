@@ -2720,7 +2720,10 @@ mod tests {
 
     #[test]
     fn frames_old_gnu_sparse_extension_blocks_before_member_data() {
-        let entries = (0..6).map(|index| (index * 100, 10)).collect::<Vec<_>>();
+        let entries = (0..5)
+            .map(|index| (index * 100, 0))
+            .chain([(500, 60), (600, 0)])
+            .collect::<Vec<_>>();
         let mut sparse_header = gnu_header(b'S', 60);
         set_old_gnu_sparse_entries(&mut sparse_header, 386, &entries[..4]);
         sparse_header[482] = 1;
@@ -2750,7 +2753,7 @@ mod tests {
         assert_eq!(map.format(), SparseFormat::OldGnu);
         assert_eq!(map.real_size(), 600);
         assert_eq!(map.stored_size(), 60);
-        assert_eq!(map.entries().len(), 6);
+        assert_eq!(map.entries().len(), 7);
         let data = data_frame(&frames, 2);
         assert_eq!((data.owner, data.len), (DataOwner::Member, 60));
 
@@ -2764,8 +2767,8 @@ mod tests {
     #[test]
     fn frames_pax_sparse_maps() {
         let mut local = raw_record(b"GNU.sparse.size", b"600");
-        local.extend_from_slice(&raw_record(b"GNU.sparse.numblocks", b"1"));
-        local.extend_from_slice(&raw_record(b"GNU.sparse.map", b"100,10"));
+        local.extend_from_slice(&raw_record(b"GNU.sparse.numblocks", b"2"));
+        local.extend_from_slice(&raw_record(b"GNU.sparse.map", b"100,10,600,0"));
         let mut bytes = Vec::new();
         append_pax(&mut bytes, b'x', &local);
         append_pax(&mut bytes, b'0', &[b'd'; 10]);
@@ -2784,7 +2787,7 @@ mod tests {
         let mut local = raw_record(b"GNU.sparse.major", b"1");
         local.extend_from_slice(&raw_record(b"GNU.sparse.minor", b"0"));
         local.extend_from_slice(&raw_record(b"GNU.sparse.realsize", b"600"));
-        let mut payload = b"1\n100\n10\n".to_vec();
+        let mut payload = b"2\n100\n10\n600\n0\n".to_vec();
         payload.resize(BLOCK_SIZE, 0);
         payload.extend_from_slice(&[b'd'; 10]);
         let mut bytes = Vec::new();

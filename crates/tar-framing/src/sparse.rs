@@ -18,6 +18,11 @@
 //! - pax sparse format 1.0, which stores the map in decimal text at the start
 //!   of the member payload, padded with NUL bytes to a block boundary.
 //!
+//! Maps that these readers interpret differently are rejected. In particular,
+//! every data region before the last must fill whole blocks, since GNU tar
+//! reads each region from a new block, and the last entry must end at the
+//! real file size, since GNU tar extends the file only up to it.
+//!
 //! See: <https://www.gnu.org/software/tar/manual/html_node/Sparse-Formats.html>
 
 use std::{ops::Range, sync::Arc};
@@ -95,9 +100,29 @@ impl SparseMap {
         stored_size: u64,
         entries: Vec<SparseEntry>,
     ) -> Result<Self, FrameError> {
+        // GNU tar, Go and Python reject sizes and offsets that do not fit in an `i64`.
+        if real_size > i64::MAX.cast_unsigned() {
+            return Err(FrameError::invalid_sparse_map(
+                position,
+                "real file size exceeds the largest signed 64-bit value",
+            ));
+        }
         let mut end = 0_u64;
         let mut total = 0_u64;
+        // GNU tar reads each data region from a new block, while other readers
+        // read the regions back to back. The layouts agree only when every
+        // data region before the last fills whole blocks.
+        let mut partial_block = false;
         for entry in &entries {
+            if entry.length > 0 {
+                if partial_block {
+                    return Err(FrameError::invalid_sparse_map(
+                        position,
+                        "a data region follows a region that ends within a block",
+                    ));
+                }
+                partial_block = !entry.length.is_multiple_of(BLOCK_SIZE as u64);
+            }
             if entry.offset < end {
                 return Err(FrameError::invalid_sparse_map(
                     position,
@@ -122,6 +147,14 @@ impl SparseMap {
             return Err(FrameError::invalid_sparse_map(
                 position,
                 "map entry lengths do not match the stored data size",
+            ));
+        }
+        // GNU tar extends the file to its real size only through the last
+        // entry, which writers set to the end of the file even when it is empty.
+        if end != real_size {
+            return Err(FrameError::invalid_sparse_map(
+                position,
+                "map does not end at the real file size",
             ));
         }
         Ok(Self {
@@ -251,12 +284,28 @@ impl SparseHeader {
         effective_size: u64,
     ) -> Result<Option<Self>, FrameError> {
         let mut sparse = PaxSparseRecords::default();
-        for (name, value) in records
-            .into_iter()
-            .flat_map(PaxRecords::as_slice)
-            .filter_map(sparse_record)
-        {
-            sparse.insert(position, name, value)?;
+        for record in records.into_iter().flat_map(PaxRecords::as_slice) {
+            // Python applies records in order, so a later `size` or `path`
+            // record replaces the real size or the sparse name there.
+            match record {
+                PaxRecord::Size(_) if sparse.size.is_some() || sparse.realsize.is_some() => {
+                    return Err(FrameError::invalid_sparse_map(
+                        position,
+                        "a size record follows the real file size",
+                    ));
+                }
+                PaxRecord::Path(_) if sparse.name => {
+                    return Err(FrameError::invalid_sparse_map(
+                        position,
+                        "a path record follows GNU.sparse.name",
+                    ));
+                }
+                _ => {
+                    if let Some((name, value)) = sparse_record(record) {
+                        sparse.insert(position, name, value)?;
+                    }
+                }
+            }
         }
         if !sparse.present {
             return Ok(None);
@@ -307,6 +356,13 @@ impl SparseHeader {
         };
 
         if payload_map {
+            // Python reads a member with `GNU.sparse.size` as format 0.0.
+            if sparse.size.is_some() {
+                return Err(FrameError::invalid_sparse_map(
+                    position,
+                    "format 1.0 records its real size in GNU.sparse.realsize",
+                ));
+            }
             if sparse.numblocks.is_some() || sparse.map.is_some() || !sparse.pairs.is_empty() {
                 return Err(FrameError::invalid_sparse_map(
                     position,
@@ -424,12 +480,25 @@ impl PendingSparseMap {
                         "extension block padding is not NUL",
                     ));
                 }
+                let first = self.entries.len();
                 let extended = parse_old_gnu_entries(
                     header_position,
                     &block[OLD_GNU_EXTENSION_ENTRIES_RANGE],
                     block[OLD_GNU_EXTENSION_IS_EXTENDED_OFFSET],
                     &mut self.entries,
                 )?;
+                // Python drops extension block entries at offset 0.
+                if self
+                    .entries
+                    .iter()
+                    .skip(first)
+                    .any(|entry| entry.offset == 0)
+                {
+                    return Err(FrameError::invalid_sparse_map(
+                        header_position,
+                        "extension block entry at offset 0",
+                    ));
+                }
                 if extended {
                     return Ok(SparseProgress::Pending(self));
                 }
@@ -539,6 +608,8 @@ struct PaxSparseRecords<'a> {
     realsize: Option<&'a [u8]>,
     numblocks: Option<&'a [u8]>,
     map: Option<&'a [u8]>,
+    /// Whether a `GNU.sparse.name` record has been read.
+    name: bool,
     /// The values of the format 0.0 `GNU.sparse.offset` and
     /// `GNU.sparse.numbytes` records, alternating in record order.
     pairs: Vec<&'a [u8]>,
@@ -547,6 +618,24 @@ struct PaxSparseRecords<'a> {
 impl<'a> PaxSparseRecords<'a> {
     fn insert(&mut self, position: u64, name: &str, value: &'a [u8]) -> Result<(), FrameError> {
         self.present = true;
+        // GNU tar sizes the map when it reads `GNU.sparse.numblocks`, so it
+        // fails on map records before it and drops the map on one after it.
+        let map_read = self.map.is_some() || !self.pairs.is_empty();
+        match name {
+            "numblocks" if map_read => {
+                return Err(FrameError::invalid_sparse_map(
+                    position,
+                    "GNU.sparse.numblocks follows the map",
+                ));
+            }
+            "map" | "offset" | "numbytes" if self.numblocks.is_none() => {
+                return Err(FrameError::invalid_sparse_map(
+                    position,
+                    "the map precedes GNU.sparse.numblocks",
+                ));
+            }
+            _ => {}
+        }
         let field = match name {
             "major" => &mut self.major,
             "minor" => &mut self.minor,
@@ -555,7 +644,10 @@ impl<'a> PaxSparseRecords<'a> {
             "numblocks" => &mut self.numblocks,
             "map" => &mut self.map,
             // The logical layer resolves the member path.
-            "name" => return Ok(()),
+            "name" => {
+                self.name = true;
+                return Ok(());
+            }
             // Like Go, require each offset to be followed by its length.
             "offset" | "numbytes" => {
                 let expected = if self.pairs.len().is_multiple_of(2) {
