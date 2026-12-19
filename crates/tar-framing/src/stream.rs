@@ -653,7 +653,7 @@ impl StreamPolicy {
     /// Configures whether GNU sparse members may be framed.
     ///
     /// This accepts old GNU sparse members (typeflag `'S'`) and pax members
-    /// with sparse format 0.1 or 1.0 records, and is disabled by default.
+    /// with sparse format 0.0, 0.1 or 1.0 records, and is disabled by default.
     /// Sparse map blocks are emitted as [`DataOwner::SparseMap`] data frames,
     /// and the completed [`SparseMap`] is exposed by
     /// [`HeaderFrame::sparse_map`] or [`DataFrame::completed_sparse_map`].

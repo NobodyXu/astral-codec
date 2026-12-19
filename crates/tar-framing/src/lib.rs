@@ -68,9 +68,10 @@
 //!   benefit in practice.
 //!
 //! - tar-framing interprets the `GNU.sparse.*` vendor records of GNU's pax sparse
-//!   formats 0.1 and 1.0 only when [`StreamPolicy::allow_gnu_sparse`] is enabled.
-//!   Format 0.0 is always rejected in that mode, because it repeats records within
-//!   one extended header. See [`sparse`] for details.
+//!   formats 0.0, 0.1 and 1.0 only when [`StreamPolicy::allow_gnu_sparse`] is enabled.
+//!   Format 0.0 repeats `GNU.sparse.offset` and `GNU.sparse.numbytes` within one
+//!   extended header, and these repetitions are read in order rather than with
+//!   last-record-wins precedence. See [`sparse`] for details.
 //!
 //! - tar-framing rejects `hdrcharset` pax records that aren't UTF-8 or `BINARY`. pax says
 //!   that "additional names may be agreed between the originator and the recipient," but

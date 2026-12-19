@@ -105,6 +105,23 @@ impl SparseFile {
             .collect()
     }
 
+    /// Returns the format 0.0 records, which keep the member name in `path`.
+    fn pax_0_0_records(&self) -> Vec<u8> {
+        [
+            sparse_record("size", &self.real_size().to_string()),
+            sparse_record("numblocks", &self.entries.len().to_string()),
+        ]
+        .into_iter()
+        .chain(self.entries.iter().flat_map(|entry| {
+            [
+                sparse_record("offset", &entry.offset.to_string()),
+                sparse_record("numbytes", &entry.length.to_string()),
+            ]
+        }))
+        .collect::<Vec<_>>()
+        .concat()
+    }
+
     fn pax_0_1_records(&self, name: &str) -> Vec<u8> {
         let map = self
             .entries
@@ -163,6 +180,15 @@ impl SparseFile {
     fn append(&self, archive: &mut ArchiveBuilder, format: SparseFormat, name: &str) {
         match format {
             SparseFormat::OldGnu => self.append_old_gnu(archive, name),
+            SparseFormat::Pax0_0 => {
+                archive.pax(b'x', &self.pax_0_0_records()).ustar(
+                    name,
+                    b'0',
+                    &self.stored(),
+                    "",
+                    0o755,
+                );
+            }
             SparseFormat::Pax0_1 => {
                 archive.pax(b'x', &self.pax_0_1_records(name)).ustar(
                     "GNUSparseFile.1/file",
@@ -189,7 +215,7 @@ impl SparseFile {
 fn append_regular(archive: &mut ArchiveBuilder, format: SparseFormat, name: &str, payload: &[u8]) {
     match format {
         SparseFormat::OldGnu => archive.gnu(name, b'0', payload, "", 0o644),
-        SparseFormat::Pax0_1 | SparseFormat::Pax1_0 => {
+        SparseFormat::Pax0_0 | SparseFormat::Pax0_1 | SparseFormat::Pax1_0 => {
             archive.ustar(name, b'0', payload, "", 0o644)
         }
     };
@@ -258,8 +284,9 @@ fn old_gnu_extension(entries: &[SparseEntry], extended: bool) -> Block {
     block
 }
 
-const FORMATS: [SparseFormat; 3] = [
+const FORMATS: [SparseFormat; 4] = [
     SparseFormat::OldGnu,
+    SparseFormat::Pax0_0,
     SparseFormat::Pax0_1,
     SparseFormat::Pax1_0,
 ];
@@ -294,6 +321,12 @@ async fn decodes_sparse_files_into_their_expanded_contents() -> TestResult {
         SparseFile::new(700, &[(0, 700)]),
     ] {
         for format in FORMATS {
+            // Pax formats 0.0 and 0.1 cannot encode an empty map.
+            if file.entries.is_empty()
+                && matches!(format, SparseFormat::Pax0_0 | SparseFormat::Pax0_1)
+            {
+                continue;
+            }
             let mut archive = ArchiveBuilder::new();
             file.append(&mut archive, format, "sparse");
             append_regular(&mut archive, format, "after", b"after");
@@ -642,6 +675,12 @@ async fn sparse_records_remain_subject_to_other_pax_policy() -> TestResult {
             sparse_record("name", "other"),
         ]
         .concat(),
+        // Format 0.0 may repeat only its map records.
+        [
+            file.pax_0_0_records(),
+            sparse_record("size", &file.real_size().to_string()),
+        ]
+        .concat(),
     ] {
         let mut archive = ArchiveBuilder::new();
         archive
@@ -794,6 +833,16 @@ async fn rejects_malformed_pax_sparse_records() -> TestResult {
             "GNU.sparse.numblocks does not match the number of map entries",
         ),
         (
+            "empty map",
+            [
+                size.clone(),
+                sparse_record("numblocks", "0"),
+                sparse_record("map", ""),
+            ]
+            .concat(),
+            "invalid decimal value",
+        ),
+        (
             "odd map",
             [
                 size.clone(),
@@ -806,12 +855,80 @@ async fn rejects_malformed_pax_sparse_records() -> TestResult {
         (
             "missing numblocks",
             [size.clone(), map.clone()].concat(),
-            "format 0.1 requires GNU.sparse.numblocks and GNU.sparse.map",
+            "formats 0.0 and 0.1 require GNU.sparse.numblocks",
         ),
         (
             "missing map",
             [size.clone(), numblocks.clone()].concat(),
-            "format 0.1 requires GNU.sparse.numblocks and GNU.sparse.map",
+            "formats 0.0 and 0.1 require GNU.sparse.map or GNU.sparse.offset records",
+        ),
+        (
+            "0.0 numbytes first",
+            [
+                size.clone(),
+                numblocks.clone(),
+                sparse_record("numbytes", "10"),
+                sparse_record("offset", "0"),
+            ]
+            .concat(),
+            "GNU.sparse.offset and GNU.sparse.numbytes records do not alternate",
+        ),
+        (
+            "0.0 repeated offset",
+            [
+                size.clone(),
+                numblocks.clone(),
+                sparse_record("offset", "0"),
+                sparse_record("offset", "100"),
+            ]
+            .concat(),
+            "GNU.sparse.offset and GNU.sparse.numbytes records do not alternate",
+        ),
+        (
+            "0.0 offset without numbytes",
+            [
+                size.clone(),
+                sparse_record("numblocks", "1"),
+                sparse_record("offset", "0"),
+                sparse_record("numbytes", "20"),
+                sparse_record("offset", "100"),
+            ]
+            .concat(),
+            "map has an offset without a length",
+        ),
+        (
+            "0.0 numblocks mismatch",
+            [
+                size.clone(),
+                numblocks.clone(),
+                sparse_record("offset", "0"),
+                sparse_record("numbytes", "20"),
+            ]
+            .concat(),
+            "GNU.sparse.numblocks does not match the number of map entries",
+        ),
+        (
+            "0.0 without GNU.sparse.size",
+            [
+                sparse_record("realsize", "200"),
+                sparse_record("numblocks", "1"),
+                sparse_record("offset", "0"),
+                sparse_record("numbytes", "20"),
+            ]
+            .concat(),
+            "format 0.0 requires GNU.sparse.size",
+        ),
+        (
+            "0.0 records and a 0.1 map",
+            [
+                size.clone(),
+                numblocks.clone(),
+                map.clone(),
+                sparse_record("offset", "0"),
+                sparse_record("numbytes", "20"),
+            ]
+            .concat(),
+            "GNU.sparse.map is combined with GNU.sparse.offset records",
         ),
         (
             "missing size",
@@ -885,7 +1002,7 @@ async fn rejects_malformed_pax_sparse_records() -> TestResult {
                 sparse_record("offset", "0"),
             ]
             .concat(),
-            "GNU.sparse.offset and GNU.sparse.numbytes are only valid in format 0.0",
+            "format 1.0 stores its map in the member payload",
         ),
     ] {
         let mut archive = ArchiveBuilder::new();
@@ -901,7 +1018,7 @@ async fn rejects_malformed_pax_sparse_records() -> TestResult {
 
 #[tokio::test]
 async fn rejects_sparse_records_on_other_member_types() -> TestResult {
-    let file = SparseFile::new(10, &[]);
+    let file = SparseFile::new(10, &[(10, 0)]);
     for (typeflag, link_name) in [(b'7', ""), (b'2', "target"), (b'5', "")] {
         let mut archive = ArchiveBuilder::new();
         archive
@@ -918,20 +1035,40 @@ async fn rejects_sparse_records_on_other_member_types() -> TestResult {
     Ok(())
 }
 
+/// GNU tar writes no version records for formats 0.0 and 0.1, but GNU tar, Go
+/// and Python read either map under either 0.x version.
+#[tokio::test]
+async fn accepts_either_0_x_version_with_either_0_x_map() -> TestResult {
+    let file = SparseFile::with_holes();
+    for minor in ["0", "1"] {
+        for map in [file.pax_0_0_records(), file.pax_0_1_records("sparse")] {
+            let records = [
+                sparse_record("major", "0"),
+                sparse_record("minor", minor),
+                map,
+            ]
+            .concat();
+            let mut archive = ArchiveBuilder::new();
+            archive
+                .pax(b'x', &records)
+                .ustar("sparse", b'0', &file.stored(), "", 0o644);
+            let bytes = archive.finish();
+
+            let mut members = TarArchive::new(bytes.as_slice())
+                .with_policy(sparse_policy())
+                .members();
+            let Some(Member::File { payload, .. }) = members.next().await? else {
+                return Err(io::Error::other("expected sparse file member").into());
+            };
+            assert!(read_payload(payload).await? == file.contents, "0.{minor}");
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn rejects_unsupported_pax_sparse_versions() -> TestResult {
     for (records, expected) in [
-        // Format 0.0 has no version records and repeats offset and numbytes.
-        (
-            [
-                sparse_record("size", "200"),
-                sparse_record("numblocks", "1"),
-                sparse_record("offset", "0"),
-                sparse_record("numbytes", "20"),
-            ]
-            .concat(),
-            "0.0",
-        ),
         (
             [
                 sparse_record("major", "2"),
@@ -944,11 +1081,11 @@ async fn rejects_unsupported_pax_sparse_versions() -> TestResult {
         (
             [
                 sparse_record("major", "0"),
-                sparse_record("minor", "0"),
+                sparse_record("minor", "2"),
                 sparse_record("realsize", "200"),
             ]
             .concat(),
-            "0.0",
+            "0.2",
         ),
     ] {
         let mut archive = ArchiveBuilder::new();

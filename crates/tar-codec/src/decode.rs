@@ -263,8 +263,9 @@ impl DecodePolicy {
     /// Configures whether GNU sparse files may be decoded.
     ///
     /// This accepts old GNU sparse members (typeflag `'S'`) and pax members
-    /// using GNU sparse format 0.1 or 1.0. The pax sparse format 0.0 is always
-    /// rejected, because it repeats records within one extended header.
+    /// using GNU sparse format 0.0, 0.1 or 1.0. The `GNU.sparse.offset` and
+    /// `GNU.sparse.numbytes` records that format 0.0 repeats are exempt from
+    /// [`PaxDecodePolicy::allow_duplicate_pax_records`].
     ///
     /// A decoded sparse file's payload yields its expanded contents, with
     /// zero bytes for each hole, and its size is the expanded size. For pax
@@ -564,6 +565,17 @@ impl PaxDecodePolicy {
             let mut keywords = HashSet::new();
             for record in records {
                 let keyword = record.keyword();
+                // A format 0.0 sparse map repeats these records by design, and
+                // framing has read every repetition in order.
+                if sparse
+                    && matches!(
+                        &keyword,
+                        PaxKeyword::Vendor { vendor, name } if vendor.as_ref() == "GNU"
+                            && matches!(name.as_ref(), "sparse.offset" | "sparse.numbytes")
+                    )
+                {
+                    continue;
+                }
                 if !keywords.insert(keyword.clone()) {
                     return Err(DecodeError::policy_violation(
                         position,

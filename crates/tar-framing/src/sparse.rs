@@ -4,18 +4,19 @@
 //! each stored region to its offset in the expanded file. Unmapped ranges
 //! (holes) are implicitly zero.
 //!
-//! tar-framing supports three of the GNU sparse encodings:
+//! tar-framing supports the GNU sparse encodings that GNU tar, Go's
+//! `archive/tar` and Python's `tarfile` read:
 //!
 //! - The old GNU format (typeflag `'S'`), which stores up to four map entries
 //!   in the member header and the rest in sparse extension blocks that follow
 //!   it. The extension blocks are not counted in the header's `size`.
+//! - pax sparse format 0.0, which stores the map as alternating
+//!   `GNU.sparse.offset` and `GNU.sparse.numbytes` records in one extended
+//!   header. These repeated records are read in order, unlike other pax
+//!   records where the last one takes effect.
 //! - pax sparse format 0.1, which stores the map in a `GNU.sparse.map` record.
 //! - pax sparse format 1.0, which stores the map in decimal text at the start
 //!   of the member payload, padded with NUL bytes to a block boundary.
-//!
-//! The pax sparse format 0.0 repeats `GNU.sparse.offset` and
-//! `GNU.sparse.numbytes` records within one extended header, which is
-//! incoherent with pax's last-record-wins semantics. It is rejected.
 //!
 //! See: <https://www.gnu.org/software/tar/manual/html_node/Sparse-Formats.html>
 
@@ -54,6 +55,9 @@ const MAX_DECIMAL_DIGITS: usize = 20;
 pub enum SparseFormat {
     /// The old GNU format, using typeflag `'S'`.
     OldGnu,
+    /// pax sparse format 0.0, using repeated `GNU.sparse.offset` and
+    /// `GNU.sparse.numbytes` records.
+    Pax0_0,
     /// pax sparse format 0.1, using a `GNU.sparse.map` record.
     Pax0_1,
     /// pax sparse format 1.0, using a map at the start of the member payload.
@@ -258,24 +262,23 @@ impl SparseHeader {
             return Ok(None);
         }
 
-        let unsupported = |version: String| {
-            FrameError::at(
-                position,
-                FrameErrorInner::UnsupportedSparseFormat { version },
-            )
-        };
+        // GNU tar writes no version records for formats 0.0 and 0.1. Like GNU
+        // tar, Go and Python, take the map from whichever 0.x encoding is
+        // present, whether or not a 0.x version is recorded.
         let payload_map = match (sparse.major, sparse.minor) {
-            (None, None) if sparse.offset_or_numbytes => {
-                return Err(unsupported("0.0".to_owned()));
-            }
             (Some(b"1"), Some(b"0")) => true,
-            (Some(b"0"), Some(b"1")) | (None, None) => false,
+            (Some(b"0"), Some(b"0" | b"1")) | (None, None) => false,
             (Some(major), Some(minor)) => {
-                return Err(unsupported(format!(
-                    "{}.{}",
-                    String::from_utf8_lossy(major),
-                    String::from_utf8_lossy(minor)
-                )));
+                return Err(FrameError::at(
+                    position,
+                    FrameErrorInner::UnsupportedSparseFormat {
+                        version: format!(
+                            "{}.{}",
+                            String::from_utf8_lossy(major),
+                            String::from_utf8_lossy(minor)
+                        ),
+                    },
+                ));
             }
             _ => {
                 return Err(FrameError::invalid_sparse_map(
@@ -284,13 +287,6 @@ impl SparseHeader {
                 ));
             }
         };
-        if sparse.offset_or_numbytes {
-            return Err(FrameError::invalid_sparse_map(
-                position,
-                "GNU.sparse.offset and GNU.sparse.numbytes are only valid in format 0.0",
-            ));
-        }
-
         // GNU tar treats `GNU.sparse.size` and `GNU.sparse.realsize` as
         // aliases, although it writes only the former for 0.1 and only the
         // latter for 1.0.
@@ -311,7 +307,7 @@ impl SparseHeader {
         };
 
         if payload_map {
-            if sparse.numblocks.is_some() || sparse.map.is_some() {
+            if sparse.numblocks.is_some() || sparse.map.is_some() || !sparse.pairs.is_empty() {
                 return Err(FrameError::invalid_sparse_map(
                     position,
                     "format 1.0 stores its map in the member payload",
@@ -328,17 +324,48 @@ impl SparseHeader {
             })));
         }
 
-        let (Some(numblocks), Some(map)) = (sparse.numblocks, sparse.map) else {
+        let Some(numblocks) = sparse.numblocks else {
             return Err(FrameError::invalid_sparse_map(
                 position,
-                "format 0.1 requires GNU.sparse.numblocks and GNU.sparse.map",
+                "formats 0.0 and 0.1 require GNU.sparse.numblocks",
             ));
         };
         let numblocks = parse_decimal(position, numblocks)?;
-        let entries = if map.is_empty() {
-            Vec::new()
-        } else {
-            parse_decimal_pairs(position, map.split(|byte| *byte == b','))?
+        let (format, entries) = match (sparse.map, sparse.pairs.is_empty()) {
+            (Some(_), false) => {
+                // Go reads the 0.0 records and Python reads the 0.1 map.
+                return Err(FrameError::invalid_sparse_map(
+                    position,
+                    "GNU.sparse.map is combined with GNU.sparse.offset records",
+                ));
+            }
+            // An empty map is rejected: Go reads it as a regular file and
+            // Python fails to parse it.
+            (Some(map), true) => (
+                SparseFormat::Pax0_1,
+                parse_decimal_pairs(position, map.split(|byte| *byte == b','))?,
+            ),
+            (None, false) => {
+                // Python only recognizes format 0.0 by its `GNU.sparse.size` record.
+                if sparse.size.is_none() {
+                    return Err(FrameError::invalid_sparse_map(
+                        position,
+                        "format 0.0 requires GNU.sparse.size",
+                    ));
+                }
+                (
+                    SparseFormat::Pax0_0,
+                    parse_decimal_pairs(position, sparse.pairs.into_iter())?,
+                )
+            }
+            // Go reads a format 0.0 member without map records as a regular
+            // file, and Python as a file of holes.
+            (None, true) => {
+                return Err(FrameError::invalid_sparse_map(
+                    position,
+                    "formats 0.0 and 0.1 require GNU.sparse.map or GNU.sparse.offset records",
+                ));
+            }
         };
         if u64::try_from(entries.len()).ok() != Some(numblocks) {
             return Err(FrameError::invalid_sparse_map(
@@ -346,14 +373,8 @@ impl SparseHeader {
                 "GNU.sparse.numblocks does not match the number of map entries",
             ));
         }
-        SparseMap::new(
-            position,
-            SparseFormat::Pax0_1,
-            real_size,
-            effective_size,
-            entries,
-        )
-        .map(|map| Some(Self::Complete(map)))
+        SparseMap::new(position, format, real_size, effective_size, entries)
+            .map(|map| Some(Self::Complete(map)))
     }
 }
 
@@ -518,7 +539,9 @@ struct PaxSparseRecords<'a> {
     realsize: Option<&'a [u8]>,
     numblocks: Option<&'a [u8]>,
     map: Option<&'a [u8]>,
-    offset_or_numbytes: bool,
+    /// The values of the format 0.0 `GNU.sparse.offset` and
+    /// `GNU.sparse.numbytes` records, alternating in record order.
+    pairs: Vec<&'a [u8]>,
 }
 
 impl<'a> PaxSparseRecords<'a> {
@@ -533,8 +556,20 @@ impl<'a> PaxSparseRecords<'a> {
             "map" => &mut self.map,
             // The logical layer resolves the member path.
             "name" => return Ok(()),
+            // Like Go, require each offset to be followed by its length.
             "offset" | "numbytes" => {
-                self.offset_or_numbytes = true;
+                let expected = if self.pairs.len().is_multiple_of(2) {
+                    "offset"
+                } else {
+                    "numbytes"
+                };
+                if name != expected {
+                    return Err(FrameError::invalid_sparse_map(
+                        position,
+                        "GNU.sparse.offset and GNU.sparse.numbytes records do not alternate",
+                    ));
+                }
+                self.pairs.push(value);
                 return Ok(());
             }
             _ => {
