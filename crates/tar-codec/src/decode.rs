@@ -16,10 +16,11 @@ use archive_trait::{
     SpecialKind,
 };
 use tar_framing::{
-    BLOCK_SIZE, FrameError, PaxExtension, PaxKeyword, PaxKind, PaxRecord, PaxValue, StreamPolicy,
-    UstarKind,
+    BLOCK_SIZE, FrameError, FrameErrorInner, PaxExtension, PaxKeyword, PaxKind, PaxRecord,
+    PaxValue, StreamPolicy, UstarKind,
     logical::{MemberExtensions, MemberFrame, MemberPayload as FramingMemberPayload, TarReader},
     sparse::SparseMap,
+    stream::DataOwner,
 };
 use thiserror::Error;
 use tokio::io::AsyncRead;
@@ -247,9 +248,11 @@ impl DecodePolicy {
 
     /// Configures the maximum payload size accepted for one GNU metadata extension.
     ///
-    /// The limit applies independently to long-name and long-link extensions.
-    /// An extension that declares a larger payload is rejected before its
-    /// payload is consumed. The default is [`DEFAULT_MAX_GNU_EXTENSION_SIZE`].
+    /// The limit applies independently to long-name and long-link extensions,
+    /// and to the extension blocks of an old GNU sparse member. An extension
+    /// that declares a larger payload is rejected before its payload is
+    /// consumed, and sparse extension blocks once they exceed the limit. The
+    /// default is [`DEFAULT_MAX_GNU_EXTENSION_SIZE`].
     /// Setting the limit to zero rejects every GNU extension. Setting it to
     /// [`u64::MAX`] permits unbounded metadata buffering.
     pub fn max_gnu_extension_size(mut self, max_gnu_extension_size: u64) -> Self {
@@ -266,17 +269,20 @@ impl DecodePolicy {
     ///
     /// A decoded sparse file's payload yields its expanded contents, with
     /// zero bytes for each hole, and its size is the expanded size. For pax
-    /// sparse members, `GNU.sparse.name` takes precedence over `path`.
+    /// sparse members, `GNU.sparse.name` takes precedence over an earlier
+    /// `path` record.
     ///
     /// Sparse members that GNU tar, Go and Python read differently are
     /// rejected. This includes some members that GNU tar writes: a `path`
     /// record after `GNU.sparse.name` (GNU tar writes one for a non-ASCII
-    /// name in format 0.1 or 1.0, and for a long name in format 0.1), and a `size` record after the real
-    /// size (GNU tar writes one when the stored data exceeds 8 GiB).
+    /// name in format 0.1 or 1.0, and for a long name in format 0.1), and a
+    /// `size` record after the real size (GNU tar writes one when the stored
+    /// data is 8 GiB or more).
     /// The `GNU.sparse.*` records that describe a sparse member are interpreted
     /// rather than subject to [`PaxDecodePolicy::vendor_extension_policy`].
     /// Old GNU sparse extension blocks count against
-    /// [`Self::max_gnu_extension_size`], and a pax 1.0 map against
+    /// [`Self::max_gnu_extension_size`], which by default allows about 5,300
+    /// data regions, and a pax 1.0 map against
     /// [`PaxDecodePolicy::max_extension_size`].
     ///
     /// This is **disabled by default**, because the expanded size is not
@@ -349,8 +355,9 @@ impl PaxDecodePolicy {
     /// Configures the maximum payload size in bytes accepted for one pax extension.
     ///
     /// The limit applies independently to each local or global extension and
-    /// covers all records in that extension. An extension that declares a
-    /// larger payload is rejected before its payload is consumed.
+    /// covers all records in that extension. It also applies to a pax 1.0
+    /// sparse map. An extension that declares a larger payload is rejected
+    /// before its payload is consumed, and a sparse map once it exceeds the limit.
     ///
     /// The default is [`DEFAULT_MAX_PAX_EXTENSION_SIZE`]. Setting the limit to
     /// zero rejects every nonempty pax extension. Setting it to [`u64::MAX`]
@@ -658,15 +665,6 @@ pub enum DecodeError {
         /// The selected policy rule that rejected the feature.
         violation: DecodePolicyViolation,
     },
-    /// A sparse member's stored data ended before its sparse map was satisfied.
-    ///
-    /// Framing validates each sparse map against the stored data size, so
-    /// this indicates an internal inconsistency rather than a malformed archive.
-    #[error("at byte {position}: sparse member data ended before its map was satisfied")]
-    TruncatedSparseData {
-        /// Source header position of the sparse member.
-        position: u64,
-    },
     /// An earlier decoding operation failed.
     #[error("tar reader is poisoned after a decoding error")]
     Poisoned,
@@ -748,9 +746,16 @@ impl<'a> SparseExpansion<'a> {
                 self.stored.clear();
                 self.stored_start = 0;
                 if !payload.next_chunk(&mut self.stored, target_len).await? {
-                    return Err(DecodeError::TruncatedSparseData {
+                    // Framing checks that the map's data regions sum to the
+                    // stored size, so this is unreachable for a valid map.
+                    return Err(FrameError {
                         position: self.position,
-                    });
+                        inner: FrameErrorInner::TruncatedPayload {
+                            owner: DataOwner::Member,
+                            remaining: end - self.offset,
+                        },
+                    }
+                    .into());
                 }
             }
             let available = &self.stored[self.stored_start..];

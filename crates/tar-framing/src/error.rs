@@ -152,7 +152,8 @@ pub enum FrameErrorInner {
     ExtensionTooLarge {
         /// The archive family containing the extension.
         format: ArchiveFormat,
-        /// The extension payload size declared in its header.
+        /// The extension payload size declared in its header, or for a sparse
+        /// map, the size read so far.
         size: u64,
         /// The configured maximum extension payload size.
         limit: u64,

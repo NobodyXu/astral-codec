@@ -125,9 +125,8 @@ impl SparseMap {
                     "map entry extends beyond the real file size",
                 ));
             }
-            total = total
-                .checked_add(entry.length)
-                .ok_or_else(|| FrameError::arithmetic_overflow(position, "sparse stored size"))?;
+            // Cannot overflow: the regions do not overlap and end within `real_size`.
+            total += entry.length;
         }
         if total != stored_size {
             return Err(FrameError::invalid_sparse_map(
@@ -418,10 +417,7 @@ impl PendingSparseMap {
         block: &Block,
         policy: &StreamPolicy,
     ) -> Result<SparseProgress, FrameError> {
-        self.map_size = self
-            .map_size
-            .checked_add(BLOCK_SIZE as u64)
-            .ok_or_else(|| FrameError::arithmetic_overflow(header_position, "sparse map size"))?;
+        self.map_size = self.map_size.saturating_add(BLOCK_SIZE as u64);
         let (format, limit) = match self.encoding {
             PendingEncoding::OldGnu { .. } => (ArchiveFormat::Gnu, policy.max_gnu_extension_size),
             PendingEncoding::Pax1_0 { .. } => (ArchiveFormat::Pax, policy.max_pax_extension_size),

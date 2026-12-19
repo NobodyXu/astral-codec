@@ -549,7 +549,8 @@ impl StreamPolicy {
     /// Sets the maximum size for each pax extension.
     ///
     /// A local or global header that declares a larger payload is rejected
-    /// before its payload is consumed. Setting the maximum to zero rejects
+    /// before its payload is consumed. The limit also applies to a pax 1.0
+    /// sparse map, which is rejected once it exceeds the limit. Setting the maximum to zero rejects
     /// every nonempty extension. Setting it to [`u64::MAX`] removes the
     /// limit for each extension. The archive-wide limit still applies to global
     /// extensions.
@@ -622,7 +623,9 @@ impl StreamPolicy {
     /// Configures the maximum size accepted for each GNU extension.
     ///
     /// A GNU extension member that declares a larger payload is rejected before
-    /// its payload is consumed. Setting the maximum to zero rejects every
+    /// its payload is consumed. The limit also applies to the extension blocks
+    /// of an old GNU sparse member, which are rejected once they exceed the
+    /// limit. Setting the maximum to zero rejects every
     /// GNU extension member. Setting it to [`u64::MAX`] removes the per-extension bound.
     pub fn max_gnu_extension_size(mut self, max_gnu_extension_size: u64) -> Self {
         self.max_gnu_extension_size = max_gnu_extension_size;

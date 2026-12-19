@@ -5,7 +5,7 @@
 //! - [`stream`] is a low-level, lossless per-block framing API.
 //! - [`logical`] is a medium-level, assembled member reader API.
 //!
-//! [`sparse`] describes the GNU sparse maps that both APIs can expose.
+//! [`sparse`] describes the GNU sparse maps that [`logical`] exposes.
 //!
 //! [`stream`] provides the basic static machine enforcement for a tar
 //! stream, including ensuring that any given stream is either strictly

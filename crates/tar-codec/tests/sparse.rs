@@ -561,6 +561,27 @@ async fn sparse_members_satisfy_cap_size_to_ustar() -> TestResult {
 }
 
 #[tokio::test]
+async fn rejects_old_gnu_sparse_typeflag_outside_gnu_archives() -> TestResult {
+    let mut ustar = ArchiveBuilder::new();
+    ustar.ustar("sparse", b'S', &[], "", 0o644);
+    let mut pax_archive = ArchiveBuilder::new();
+    pax_archive
+        .pax(b'x', &pax(&[("mtime", "0")]))
+        .ustar("sparse", b'S', &[], "", 0o644);
+    for archive in [ustar, pax_archive] {
+        let result = decode_first(&archive.finish(), sparse_policy()).await;
+        assert!(matches!(
+            result,
+            Err(DecodeError::Framing(FrameError {
+                inner: FrameErrorInner::UnsupportedTypeflag { typeflag: b'S' },
+                ..
+            }))
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn sparse_members_require_opt_in() -> TestResult {
     for format in FORMATS {
         let mut archive = ArchiveBuilder::new();
