@@ -696,9 +696,6 @@ struct SparseExpansion<'a> {
     entry: usize,
     /// The number of expanded bytes already yielded.
     offset: u64,
-    /// Stored data read from the member payload but not yet yielded.
-    stored: Vec<u8>,
-    stored_start: usize,
 }
 
 impl<'a> SparseExpansion<'a> {
@@ -708,8 +705,6 @@ impl<'a> SparseExpansion<'a> {
             map,
             entry: 0,
             offset: 0,
-            stored: Vec::new(),
-            stored_start: 0,
         }
     }
 
@@ -719,7 +714,6 @@ impl<'a> SparseExpansion<'a> {
         buffer: &mut Vec<u8>,
         target_len: usize,
     ) -> Result<bool, DecodeError> {
-        let target_len = target_len.max(BLOCK_SIZE);
         loop {
             let (start, end) = match self.map.entries().get(self.entry) {
                 Some(entry) => (entry.offset, entry.offset + entry.length),
@@ -727,7 +721,7 @@ impl<'a> SparseExpansion<'a> {
             };
             if self.offset < start {
                 // A hole before the next stored region, or at the end of the file.
-                let len = (start - self.offset).min(target_len as u64);
+                let len = (start - self.offset).min(target_len.max(BLOCK_SIZE) as u64);
                 buffer.clear();
                 buffer.resize(len as usize, 0);
                 self.offset += len;
@@ -741,36 +735,33 @@ impl<'a> SparseExpansion<'a> {
                 continue;
             }
 
-            if self.stored_start == self.stored.len() {
-                // Reset first: a cancelled read may take the buffer's contents.
-                self.stored.clear();
-                self.stored_start = 0;
-                if !payload.next_chunk(&mut self.stored, target_len).await? {
-                    // Framing checks that the map's data regions sum to the
-                    // stored size, so this is unreachable for a valid map.
-                    return Err(FrameError {
-                        position: self.position,
-                        inner: FrameErrorInner::TruncatedPayload {
-                            owner: DataOwner::Member,
-                            remaining: end - self.offset,
-                        },
-                    }
-                    .into());
+            // Framing reads whole blocks, and every data region but the last
+            // fills whole blocks, so a chunk never extends past this region.
+            let remaining = end - self.offset;
+            let target_len =
+                usize::try_from(remaining).map_or(target_len, |len| len.min(target_len));
+            if !payload.next_chunk(buffer, target_len).await? {
+                // Framing checks that the map's data regions sum to the stored
+                // size, so this is unreachable for a valid map.
+                return Err(FrameError {
+                    position: self.position,
+                    inner: FrameErrorInner::TruncatedPayload {
+                        owner: DataOwner::Member,
+                        remaining,
+                    },
                 }
+                .into());
             }
-            let available = &self.stored[self.stored_start..];
-            let len = (end - self.offset)
-                .min(target_len as u64)
-                .min(available.len() as u64) as usize;
-            if self.stored_start == 0 && len == available.len() {
-                std::mem::swap(buffer, &mut self.stored);
-                self.stored.clear();
-            } else {
-                buffer.clear();
-                buffer.extend_from_slice(&available[..len]);
-                self.stored_start += len;
+            if buffer.len() as u64 > remaining {
+                return Err(FrameError {
+                    position: self.position,
+                    inner: FrameErrorInner::InvalidSparseMap {
+                        reason: "a data region ends within a block",
+                    },
+                }
+                .into());
             }
-            self.offset += len as u64;
+            self.offset += buffer.len() as u64;
             return Ok(true);
         }
     }
