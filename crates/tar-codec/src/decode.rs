@@ -16,8 +16,11 @@ use archive_trait::{
     SpecialKind,
 };
 use tar_framing::{
-    FrameError, PaxExtension, PaxKeyword, PaxKind, PaxRecord, PaxValue, StreamPolicy, UstarKind,
+    BLOCK_SIZE, FrameError, FrameErrorInner, PaxExtension, PaxKeyword, PaxKind, PaxRecord,
+    PaxValue, StreamPolicy, UstarKind,
     logical::{MemberExtensions, MemberFrame, MemberPayload as FramingMemberPayload, TarReader},
+    sparse::SparseMap,
+    stream::DataOwner,
 };
 use thiserror::Error;
 use tokio::io::AsyncRead;
@@ -75,7 +78,8 @@ impl<R> TarArchive<R> {
             )
             .allow_gnu_extensions_without_terminator(policy.allow_gnu_extensions_without_terminator)
             .allow_pax_base256_uid_and_gid(policy.pax_policy.allow_base256_uid_and_gid)
-            .max_gnu_extension_size(policy.max_gnu_extension_size);
+            .max_gnu_extension_size(policy.max_gnu_extension_size)
+            .allow_gnu_sparse(policy.allow_gnu_sparse);
         self.reader = self.reader.with_policy(stream_policy);
         self.policy = policy;
         self
@@ -94,6 +98,7 @@ pub struct DecodePolicy {
     allow_header_uname_and_gname_without_terminator: bool,
     allow_gnu_extensions_without_terminator: bool,
     max_gnu_extension_size: u64,
+    allow_gnu_sparse: bool,
     pax_policy: PaxDecodePolicy,
 }
 
@@ -176,6 +181,7 @@ impl Default for DecodePolicy {
             allow_header_uname_and_gname_without_terminator: false,
             allow_gnu_extensions_without_terminator: false,
             max_gnu_extension_size: DEFAULT_MAX_GNU_EXTENSION_SIZE,
+            allow_gnu_sparse: false,
             pax_policy: PaxDecodePolicy::default(),
         }
     }
@@ -242,13 +248,49 @@ impl DecodePolicy {
 
     /// Configures the maximum payload size accepted for one GNU metadata extension.
     ///
-    /// The limit applies independently to long-name and long-link extensions.
-    /// An extension that declares a larger payload is rejected before its
-    /// payload is consumed. The default is [`DEFAULT_MAX_GNU_EXTENSION_SIZE`].
+    /// The limit applies independently to long-name and long-link extensions,
+    /// and to the extension blocks of an old GNU sparse member. An extension
+    /// that declares a larger payload is rejected before its payload is
+    /// consumed, and sparse extension blocks once they exceed the limit. The
+    /// default is [`DEFAULT_MAX_GNU_EXTENSION_SIZE`].
     /// Setting the limit to zero rejects every GNU extension. Setting it to
     /// [`u64::MAX`] permits unbounded metadata buffering.
     pub fn max_gnu_extension_size(mut self, max_gnu_extension_size: u64) -> Self {
         self.max_gnu_extension_size = max_gnu_extension_size;
+        self
+    }
+
+    /// Configures whether GNU sparse files may be decoded.
+    ///
+    /// This accepts old GNU sparse members (typeflag `'S'`) and pax members
+    /// using GNU sparse format 0.0, 0.1 or 1.0. The `GNU.sparse.offset` and
+    /// `GNU.sparse.numbytes` records that format 0.0 repeats are exempt from
+    /// [`PaxDecodePolicy::allow_duplicate_pax_records`].
+    ///
+    /// A decoded sparse file's payload yields its expanded contents, with
+    /// zero bytes for each hole, and its size is the expanded size. For pax
+    /// sparse members, `GNU.sparse.name` takes precedence over an earlier
+    /// `path` record.
+    ///
+    /// Sparse members that GNU tar, Go and Python read differently are
+    /// rejected. This includes some members that GNU tar writes: a `path`
+    /// record after `GNU.sparse.name` (GNU tar writes one for a non-ASCII
+    /// name in format 0.1 or 1.0, and for a long name in format 0.1), and a
+    /// `size` record after the real size (GNU tar writes one when the stored
+    /// data is 8 GiB or more).
+    /// The `GNU.sparse.*` records that describe a sparse member are interpreted
+    /// rather than subject to [`PaxDecodePolicy::vendor_extension_policy`].
+    /// Old GNU sparse extension blocks count against
+    /// [`Self::max_gnu_extension_size`], which by default allows about 5,300
+    /// data regions, and a pax 1.0 map against
+    /// [`PaxDecodePolicy::max_extension_size`].
+    ///
+    /// This is **disabled by default**, because the expanded size is not
+    /// bounded by the archive size: a small archive can describe an
+    /// arbitrarily large file of holes. When disabled, typeflag `'S'` is
+    /// rejected and `GNU.sparse.*` records are uninterpreted vendor records.
+    pub fn allow_gnu_sparse(mut self, allow: bool) -> Self {
+        self.allow_gnu_sparse = allow;
         self
     }
 
@@ -261,8 +303,12 @@ impl DecodePolicy {
     fn check_member<R>(&self, frame: &MemberFrame<'_, R>) -> Result<(), DecodeError> {
         match &frame.extensions {
             MemberExtensions::Pax(state) => {
+                // Framing has interpreted and validated the `GNU.sparse.*`
+                // records in a sparse member's local extension.
+                let sparse = frame.header.sparse_map.is_some();
                 for extension in state.extensions() {
-                    self.pax_policy.check_extension(extension)?;
+                    self.pax_policy
+                        .check_extension(extension, sparse && extension.kind == PaxKind::Local)?;
                 }
             }
             MemberExtensions::Gnu {
@@ -309,8 +355,9 @@ impl PaxDecodePolicy {
     /// Configures the maximum payload size in bytes accepted for one pax extension.
     ///
     /// The limit applies independently to each local or global extension and
-    /// covers all records in that extension. An extension that declares a
-    /// larger payload is rejected before its payload is consumed.
+    /// covers all records in that extension. It also applies to a pax 1.0
+    /// sparse map. An extension that declares a larger payload is rejected
+    /// before its payload is consumed, and a sparse map once it exceeds the limit.
     ///
     /// The default is [`DEFAULT_MAX_PAX_EXTENSION_SIZE`]. Setting the limit to
     /// zero rejects every nonempty pax extension. Setting it to [`u64::MAX`]
@@ -372,7 +419,8 @@ impl PaxDecodePolicy {
     /// This can produce output that differs from the archive's intended
     /// contents. For example, `GNU.sparse.*` records can change a member's
     /// effective name, logical size, and mapping from stored payload bytes to
-    /// file contents; these semantics are ignored when this option is enabled.
+    /// file contents; these semantics are ignored when this option is enabled,
+    /// unless [`DecodePolicy::allow_gnu_sparse`] is also enabled.
     ///
     /// **IMPORTANT**: Only permit records whose ignored semantics are
     /// acceptable. Unknown vendor-namespaced pax records are **forbidden by
@@ -444,7 +492,11 @@ impl PaxDecodePolicy {
         self
     }
 
-    fn check_extension(&self, extension: &PaxExtension) -> Result<(), DecodeError> {
+    /// Checks the records of one pax extension.
+    ///
+    /// When `sparse` is set, the extension's `GNU.sparse.*` records describe a
+    /// sparse member and are not unknown vendor records.
+    fn check_extension(&self, extension: &PaxExtension, sparse: bool) -> Result<(), DecodeError> {
         let position = extension.position;
         if extension.kind == PaxKind::Global && !self.allow_global_pax_extensions {
             return Err(DecodeError::policy_violation(
@@ -460,6 +512,7 @@ impl PaxDecodePolicy {
                 name,
                 value,
             } = record
+                && !(sparse && vendor.as_ref() == "GNU" && name.starts_with("sparse."))
             {
                 let allowed = match &self.vendor_extension_policy {
                     PaxVendorExtensionPolicy::RejectUnknown => false,
@@ -514,6 +567,17 @@ impl PaxDecodePolicy {
             let mut keywords = HashSet::new();
             for record in records {
                 let keyword = record.keyword();
+                // A format 0.0 sparse map repeats these records by design, and
+                // framing has read every repetition in order.
+                if sparse
+                    && matches!(
+                        &keyword,
+                        PaxKeyword::Vendor { vendor, name } if vendor.as_ref() == "GNU"
+                            && matches!(name.as_ref(), "sparse.offset" | "sparse.numbytes")
+                    )
+                {
+                    continue;
+                }
                 if !keywords.insert(keyword.clone()) {
                     return Err(DecodeError::policy_violation(
                         position,
@@ -616,9 +680,91 @@ impl DecodeError {
 }
 
 /// A tar member payload adapted to [`MemberPayloadTrait`].
+///
+/// A sparse file's payload yields its expanded contents.
 pub struct TarMemberPayload<'a, R> {
     payload: FramingMemberPayload<'a, R>,
+    sparse: Option<SparseExpansion<'a>>,
     poisoned: &'a mut bool,
+}
+
+/// The progress of expanding a sparse member's stored data regions.
+struct SparseExpansion<'a> {
+    position: u64,
+    map: &'a SparseMap,
+    /// The index of the first map entry that does not end before `offset`.
+    entry: usize,
+    /// The number of expanded bytes already yielded.
+    offset: u64,
+}
+
+impl<'a> SparseExpansion<'a> {
+    fn new(position: u64, map: &'a SparseMap) -> Self {
+        Self {
+            position,
+            map,
+            entry: 0,
+            offset: 0,
+        }
+    }
+
+    async fn next_chunk<R: AsyncRead + Unpin>(
+        &mut self,
+        payload: &mut FramingMemberPayload<'_, R>,
+        buffer: &mut Vec<u8>,
+        target_len: usize,
+    ) -> Result<bool, DecodeError> {
+        loop {
+            let (start, end) = match self.map.entries().get(self.entry) {
+                Some(entry) => (entry.offset, entry.offset + entry.length),
+                None => (self.map.real_size(), self.map.real_size()),
+            };
+            if self.offset < start {
+                // A hole before the next stored region, or at the end of the file.
+                let len = (start - self.offset).min(target_len.max(BLOCK_SIZE) as u64);
+                buffer.clear();
+                buffer.resize(len as usize, 0);
+                self.offset += len;
+                return Ok(true);
+            }
+            if self.offset == end {
+                if self.entry == self.map.entries().len() {
+                    return Ok(false);
+                }
+                self.entry += 1;
+                continue;
+            }
+
+            // Framing reads whole blocks, and every data region but the last
+            // fills whole blocks, so a chunk never extends past this region.
+            let remaining = end - self.offset;
+            let target_len =
+                usize::try_from(remaining).map_or(target_len, |len| len.min(target_len));
+            if !payload.next_chunk(buffer, target_len).await? {
+                // Framing checks that the map's data regions sum to the stored
+                // size, so this is unreachable for a valid map.
+                return Err(FrameError {
+                    position: self.position,
+                    inner: FrameErrorInner::TruncatedPayload {
+                        owner: DataOwner::Member,
+                        remaining,
+                    },
+                }
+                .into());
+            }
+            if buffer.len() as u64 > remaining {
+                return Err(FrameError {
+                    position: self.position,
+                    inner: FrameErrorInner::InvalidSparseMap {
+                        reason: "a data region ends within a block",
+                    },
+                }
+                .into());
+            }
+            self.offset += buffer.len() as u64;
+            return Ok(true);
+        }
+    }
 }
 
 impl<R: AsyncRead + Unpin> MemberPayloadTrait for TarMemberPayload<'_, R> {
@@ -632,11 +778,19 @@ impl<R: AsyncRead + Unpin> MemberPayloadTrait for TarMemberPayload<'_, R> {
         if *self.poisoned {
             return Err(DecodeError::Poisoned);
         }
-        self.payload
-            .next_chunk(buffer, target_len)
-            .await
-            .inspect_err(|_| *self.poisoned = true)
-            .map_err(Into::into)
+        match &mut self.sparse {
+            Some(sparse) => {
+                sparse
+                    .next_chunk(&mut self.payload, buffer, target_len)
+                    .await
+            }
+            None => self
+                .payload
+                .next_chunk(buffer, target_len)
+                .await
+                .map_err(Into::into),
+        }
+        .inspect_err(|_| *self.poisoned = true)
     }
 
     async fn skip(self) -> Result<(), Self::Error> {
@@ -672,19 +826,28 @@ impl<R: AsyncRead + Unpin> ArchiveTrait for TarArchive<R> {
             Err(error) => Err(error.into()),
         }
         .inspect_err(|_| *poisoned = true)?;
-        Ok(member
-            .map(|member| member.map_payload(|payload| TarMemberPayload { payload, poisoned })))
+        Ok(member.map(|member| {
+            member.map_payload(|(payload, sparse)| TarMemberPayload {
+                payload,
+                sparse,
+                poisoned,
+            })
+        }))
     }
 }
+
+/// A member's framing payload and, for a sparse file, its expansion state.
+type DecodedPayload<'a, R> = (FramingMemberPayload<'a, R>, Option<SparseExpansion<'a>>);
 
 fn decode_member<'a, R>(
     frame: MemberFrame<'a, R>,
     policy: &DecodePolicy,
-) -> Result<Member<FramingMemberPayload<'a, R>>, DecodeError> {
+) -> Result<Member<DecodedPayload<'a, R>>, DecodeError> {
     policy.check_member(&frame)?;
     let position = frame.header.position;
     let kind = frame.header.kind;
-    let size = frame.header.effective_size;
+    let sparse_map = frame.header.sparse_map;
+    let size = sparse_map.map_or(frame.header.effective_size, SparseMap::real_size);
     let executable = frame.header.mode.unwrap_or_default() & 0o100 != 0;
     let path = std::str::from_utf8(frame.effective_path()?)
         .map(str::to_owned)
@@ -709,7 +872,10 @@ fn decode_member<'a, R>(
             metadata,
             size,
             executable,
-            payload: frame.payload,
+            payload: (
+                frame.payload,
+                sparse_map.map(|map| SparseExpansion::new(position, map)),
+            ),
         },
         UstarKind::Directory => Member::Directory { metadata },
         UstarKind::SymbolicLink => Member::SymbolicLink { metadata, target },
@@ -717,7 +883,7 @@ fn decode_member<'a, R>(
             metadata,
             target,
             size,
-            payload: frame.payload,
+            payload: (frame.payload, None),
         },
         UstarKind::CharacterDevice => Member::Special {
             metadata,

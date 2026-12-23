@@ -27,6 +27,7 @@
 //!     state "AwaitingHeader" as PosixBoundary
 //!     state PosixHeader <<choice>>
 //!     state "ReadingMember" as PosixMemberData
+//!     state "ReadingSparseMap" as PosixSparseMap
 //!
 //!     PosixBoundary --> PosixHeader: next header
 //!     PosixHeader --> ReadingPax: x or g
@@ -36,6 +37,9 @@
 //!     ReadingPax --> PosixBoundary: global g payload complete
 //!     AwaitingUstarHeader --> PosixMemberData: member data
 //!     AwaitingUstarHeader --> PosixBoundary: empty member
+//!     AwaitingUstarHeader --> PosixSparseMap: sparse 1.0 member
+//!     PosixSparseMap --> PosixMemberData: map complete
+//!     PosixSparseMap --> PosixBoundary: map complete, no data
 //!     PosixMemberData --> PosixBoundary: payload complete
 //!   }
 //!
@@ -44,6 +48,7 @@
 //!     state "AwaitingHeader" as GnuBoundary
 //!     state GnuHeader <<choice>>
 //!     state "ReadingMember" as GnuMemberData
+//!     state "ReadingSparseMap" as GnuSparseMap
 //!
 //!     GnuBoundary --> GnuHeader: next header
 //!     GnuHeader --> ReadingGnu: nonempty L or K
@@ -53,6 +58,10 @@
 //!     AwaitingGnuMember --> ReadingGnu: nonempty extension of the other kind
 //!     AwaitingGnuMember --> GnuMemberData: member data
 //!     AwaitingGnuMember --> GnuBoundary: empty member
+//!     GnuHeader --> GnuSparseMap: extended S member
+//!     AwaitingGnuMember --> GnuSparseMap: extended S member
+//!     GnuSparseMap --> GnuMemberData: map complete
+//!     GnuSparseMap --> GnuBoundary: map complete, no data
 //!     GnuMemberData --> GnuBoundary: payload complete
 //!   }
 //!
@@ -96,6 +105,7 @@ use crate::{
         parse_octal,
     },
     pax::{GlobalPaxRecords, PaxRecords, SharedPaxRecords},
+    sparse::{PendingSparseMap, SharedSparseMap, SparseHeader, SparseProgress, sparse_record},
 };
 
 /// Represents a single non-terminator physical block in a tar stream.
@@ -158,12 +168,22 @@ pub struct HeaderFrame {
     /// This is also the number of payload bytes for which data frames will be
     /// emitted. Member kinds that cannot carry payload are rejected when either
     /// their declared or effective size is nonzero.
+    ///
+    /// For a pax 1.0 sparse member, this includes the sparse map at the start of
+    /// the payload. An old GNU sparse member's extension blocks are not part of
+    /// its payload, but are also emitted as [`DataOwner::SparseMap`] data frames
+    /// before the payload.
     pub effective_size: u64,
     pub(crate) mode: Option<u64>,
     pub(crate) uid: Option<u64>,
     pub(crate) gid: Option<u64>,
     pub(crate) mtime: Option<u64>,
+    /// A sparse map completed by this header.
+    pub(crate) sparse_map: Option<SharedSparseMap>,
 }
+
+/// A header frame and any sparse map that continues after it.
+type HeaderWithSparseMap = (HeaderFrame, Option<PendingSparseMap>);
 
 impl HeaderFrame {
     fn ustar(
@@ -173,14 +193,14 @@ impl HeaderFrame {
         local_records: Option<&PaxRecords>,
         global_records: &GlobalPaxRecords,
         policy: &StreamPolicy,
-    ) -> Result<Self, FrameError> {
+    ) -> Result<HeaderWithSparseMap, FrameError> {
         // A local `linkpath` can supply a target or, if empty, suppress the global
         // target for this member.
         let has_linkpath = matches!(
             PaxState::effective_record_from(local_records, global_records, &PaxKeyword::LinkPath),
             Some(PaxRecord::LinkPath(PaxValue::Value(_)))
         );
-        let kind = UstarKind::from_header(position, &block, has_linkpath)?;
+        let kind = UstarKind::from_header(position, &block, block[TYPEFLAG_OFFSET], has_linkpath)?;
 
         let fields = NumericFields::parse(position, &block, ArchiveFormat::Pax, policy)?;
         Self::validate_owner_names(position, &block, policy)?;
@@ -199,6 +219,20 @@ impl HeaderFrame {
         )?;
         validate_pax_member_size(position, kind, declared_size, effective_size, policy)?;
 
+        // GNU sparse records are ordinary vendor records unless sparse
+        // decoding is enabled.
+        let sparse = if policy.allow_gnu_sparse {
+            SparseHeader::pax(position, local_records, effective_size)?
+        } else {
+            None
+        };
+        if sparse.is_some() && !matches!(block[TYPEFLAG_OFFSET], 0 | b'0') {
+            return Err(FrameError::invalid_sparse_map(
+                position,
+                "sparse member is not a regular file",
+            ));
+        }
+
         Ok(Self {
             position,
             block,
@@ -210,7 +244,9 @@ impl HeaderFrame {
             uid: fields.uid,
             gid: fields.gid,
             mtime: fields.mtime,
-        })
+            sparse_map: None,
+        }
+        .with_sparse_header(sparse))
     }
 
     fn gnu(
@@ -219,11 +255,22 @@ impl HeaderFrame {
         declared_size: u64,
         has_long_link: bool,
         policy: &StreamPolicy,
-    ) -> Result<Self, FrameError> {
-        let kind = UstarKind::from_header(position, &block, has_long_link)?;
+    ) -> Result<HeaderWithSparseMap, FrameError> {
+        // An old GNU sparse member is a regular file whose payload is mapped
+        // into the expanded file.
+        let is_sparse = policy.allow_gnu_sparse && block[TYPEFLAG_OFFSET] == b'S';
+        let typeflag = if is_sparse {
+            b'0'
+        } else {
+            block[TYPEFLAG_OFFSET]
+        };
+        let kind = UstarKind::from_header(position, &block, typeflag, has_long_link)?;
         validate_gnu_member_size(position, kind, declared_size)?;
         let fields = NumericFields::parse(position, &block, ArchiveFormat::Gnu, policy)?;
         Self::validate_owner_names(position, &block, policy)?;
+        let sparse = is_sparse
+            .then(|| SparseHeader::old_gnu(position, &block, declared_size))
+            .transpose()?;
 
         Ok(Self {
             position,
@@ -236,7 +283,20 @@ impl HeaderFrame {
             uid: fields.uid,
             gid: fields.gid,
             mtime: fields.mtime,
-        })
+            sparse_map: None,
+        }
+        .with_sparse_header(sparse))
+    }
+
+    fn with_sparse_header(mut self, sparse: Option<SparseHeader>) -> HeaderWithSparseMap {
+        match sparse {
+            Some(SparseHeader::Complete(map)) => {
+                self.sparse_map = Some(Arc::new(map));
+                (self, None)
+            }
+            Some(SparseHeader::Pending(map)) => (self, Some(map)),
+            None => (self, None),
+        }
     }
 
     fn validate_owner_names(
@@ -342,6 +402,11 @@ pub enum DataOwner {
     Gnu(GnuKind),
     /// Payload bytes belonging to an ordinary archive member.
     Member,
+    /// GNU sparse map bytes belonging to the preceding ordinary member.
+    ///
+    /// These are old GNU sparse extension blocks, or a pax 1.0 sparse map at
+    /// the start of the member payload.
+    SparseMap,
 }
 
 /// A payload physical block.
@@ -363,6 +428,8 @@ pub struct DataFrame {
     /// This is `Some` only for the last data block belonging to a local or
     /// global pax header; other payload data carries `None`.
     pub(super) completed_pax_extension: Option<PaxExtension>,
+    /// The sparse map completed by this final sparse map block.
+    pub(super) completed_sparse_map: Option<SharedSparseMap>,
 }
 
 impl DataFrame {
@@ -399,6 +466,11 @@ pub(super) enum State {
     },
     /// GNU extension is pending; accept another distinct extension or its member.
     AwaitingGnuMember { pending: PendingGnu },
+    /// Consume the GNU sparse map blocks that precede an ordinary member's data.
+    ReadingSparseMap {
+        header_position: u64,
+        map: PendingSparseMap,
+    },
     /// Consume the payload blocks declared for an ordinary member.
     ReadingMember { remaining: u64 },
     /// The first zero end marker was read; require the second zero block.
@@ -439,14 +511,15 @@ struct MemberChunk {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StreamPolicy {
     trailing_data_policy: TrailingDataPolicy,
-    max_pax_extension_size: u64,
+    pub(crate) max_pax_extension_size: u64,
     max_global_pax_extensions_size: u64,
     allow_pax_hardlink_linkdata: bool,
     allow_all_nul_numeric_fields: bool,
     allow_header_uname_and_gname_without_terminator: bool,
     allow_pax_base256_uid_and_gid: bool,
     pub(super) allow_gnu_extensions_without_terminator: bool,
-    max_gnu_extension_size: u64,
+    pub(crate) max_gnu_extension_size: u64,
+    allow_gnu_sparse: bool,
 }
 
 impl Default for StreamPolicy {
@@ -461,6 +534,7 @@ impl Default for StreamPolicy {
             allow_pax_base256_uid_and_gid: false,
             allow_gnu_extensions_without_terminator: false,
             max_gnu_extension_size: DEFAULT_MAX_GNU_EXTENSION_SIZE,
+            allow_gnu_sparse: false,
         }
     }
 }
@@ -475,7 +549,8 @@ impl StreamPolicy {
     /// Sets the maximum size for each pax extension.
     ///
     /// A local or global header that declares a larger payload is rejected
-    /// before its payload is consumed. Setting the maximum to zero rejects
+    /// before its payload is consumed. The limit also applies to a pax 1.0
+    /// sparse map, which is rejected once it exceeds the limit. Setting the maximum to zero rejects
     /// every nonempty extension. Setting it to [`u64::MAX`] removes the
     /// limit for each extension. The archive-wide limit still applies to global
     /// extensions.
@@ -548,10 +623,28 @@ impl StreamPolicy {
     /// Configures the maximum size accepted for each GNU extension.
     ///
     /// A GNU extension member that declares a larger payload is rejected before
-    /// its payload is consumed. Setting the maximum to zero rejects every
+    /// its payload is consumed. The limit also applies to the extension blocks
+    /// of an old GNU sparse member, which are rejected once they exceed the
+    /// limit. Setting the maximum to zero rejects every
     /// GNU extension member. Setting it to [`u64::MAX`] removes the per-extension bound.
     pub fn max_gnu_extension_size(mut self, max_gnu_extension_size: u64) -> Self {
         self.max_gnu_extension_size = max_gnu_extension_size;
+        self
+    }
+
+    /// Configures whether GNU sparse members may be framed.
+    ///
+    /// This accepts old GNU sparse members (typeflag `'S'`) and pax members
+    /// with sparse format 0.0, 0.1 or 1.0 records, and is disabled by default.
+    /// Sparse map blocks are emitted as [`DataOwner::SparseMap`] data frames,
+    /// and the completed map is exposed on the [`logical`](crate::logical) member header.
+    ///
+    /// When disabled, typeflag `'S'` is unsupported and `GNU.sparse.*` pax
+    /// records are uninterpreted vendor records. When enabled, `GNU.sparse.*`
+    /// records must form a supported sparse format and cannot appear in a
+    /// global pax header.
+    pub fn allow_gnu_sparse(mut self, allow: bool) -> Self {
+        self.allow_gnu_sparse = allow;
         self
     }
 }
@@ -808,6 +901,15 @@ impl<R: AsyncRead + Unpin> TarStream<R> {
             State::AwaitingGnuMember { .. } => FrameErrorInner::UnexpectedEof {
                 expected: "ordinary GNU member header after a GNU extension",
             },
+            State::ReadingSparseMap { map, .. } => match map.remaining_payload() {
+                Some(remaining) => FrameErrorInner::TruncatedPayload {
+                    owner: DataOwner::SparseMap,
+                    remaining,
+                },
+                None => FrameErrorInner::UnexpectedEof {
+                    expected: "old GNU sparse extension block",
+                },
+            },
             State::ReadingMember { remaining } => FrameErrorInner::TruncatedPayload {
                 owner: DataOwner::Member,
                 remaining: *remaining,
@@ -854,6 +956,19 @@ impl<R: AsyncRead + Unpin> TarStream<R> {
                             };
                         }
                         PaxKind::Global => {
+                            // Sparse maps describe one member, and would be
+                            // differential-prone if inherited by later members.
+                            if self.policy.allow_gnu_sparse
+                                && records
+                                    .as_slice()
+                                    .iter()
+                                    .any(|record| sparse_record(record).is_some())
+                            {
+                                return Err(FrameError::invalid_sparse_map(
+                                    header_position,
+                                    "GNU sparse records cannot appear in a global pax header",
+                                ));
+                            }
                             self.global_pax_records.apply(&records);
                             self.state = State::AwaitingHeader;
                         }
@@ -878,6 +993,7 @@ impl<R: AsyncRead + Unpin> TarStream<R> {
                     len,
                     owner: DataOwner::Pax(kind),
                     completed_pax_extension,
+                    completed_sparse_map: None,
                 })))
             }
             State::AwaitingUstarHeader { records } => {
@@ -921,6 +1037,7 @@ impl<R: AsyncRead + Unpin> TarStream<R> {
                     len,
                     owner: DataOwner::Gnu(kind),
                     completed_pax_extension: None,
+                    completed_sparse_map: None,
                 })))
             }
             State::AwaitingGnuMember { pending } => {
@@ -935,6 +1052,34 @@ impl<R: AsyncRead + Unpin> TarStream<R> {
                 self.process_gnu_header(position, block, parsed, pending)
                     .map(Some)
             }
+            State::ReadingSparseMap {
+                header_position,
+                map,
+            } => {
+                let len = map.block_len();
+                let completed_sparse_map =
+                    match map.consume(header_position, &block, &self.policy)? {
+                        SparseProgress::Pending(map) => {
+                            self.state = State::ReadingSparseMap {
+                                header_position,
+                                map,
+                            };
+                            None
+                        }
+                        SparseProgress::Complete { map, remaining } => {
+                            self.state = State::for_member_payload(remaining);
+                            Some(Arc::new(map))
+                        }
+                    };
+                Ok(Some(Frame::Data(DataFrame {
+                    position,
+                    block,
+                    len,
+                    owner: DataOwner::SparseMap,
+                    completed_pax_extension: None,
+                    completed_sparse_map,
+                })))
+            }
             State::ReadingMember { mut remaining } => {
                 let len = remaining.min(BLOCK_SIZE as u64) as usize;
                 remaining -= len as u64;
@@ -945,6 +1090,7 @@ impl<R: AsyncRead + Unpin> TarStream<R> {
                     len,
                     owner: DataOwner::Member,
                     completed_pax_extension: None,
+                    completed_sparse_map: None,
                 })))
             }
             State::AwaitingSecondZero => {
@@ -1098,7 +1244,7 @@ impl<R: AsyncRead + Unpin> TarStream<R> {
         parsed: ParsedHeader,
         local_pax_records: Option<SharedPaxRecords>,
     ) -> Result<Frame, FrameError> {
-        let frame = HeaderFrame::ustar(
+        let header = HeaderFrame::ustar(
             position,
             block,
             parsed.size,
@@ -1106,8 +1252,7 @@ impl<R: AsyncRead + Unpin> TarStream<R> {
             &self.global_pax_records,
             &self.policy,
         )?;
-        self.state = State::for_member_payload(frame.effective_size);
-        Ok(Frame::Header(frame))
+        self.enter_member(header)
     }
 
     fn process_gnu_header(
@@ -1165,14 +1310,34 @@ impl<R: AsyncRead + Unpin> TarStream<R> {
             }));
         }
 
-        let frame = HeaderFrame::gnu(
+        let header = HeaderFrame::gnu(
             position,
             block,
             parsed.size,
             pending.long_link,
             &self.policy,
         )?;
-        self.state = State::for_member_payload(frame.effective_size);
+        self.enter_member(header)
+    }
+
+    /// Emits an ordinary member header and enters its sparse map or payload state.
+    fn enter_member(
+        &mut self,
+        (frame, sparse_map): HeaderWithSparseMap,
+    ) -> Result<Frame, FrameError> {
+        self.state = match sparse_map {
+            Some(map) if map.remaining_payload() == Some(0) => {
+                return Err(FrameError::invalid_sparse_map(
+                    frame.position,
+                    "member payload does not contain its map",
+                ));
+            }
+            Some(map) => State::ReadingSparseMap {
+                header_position: frame.position,
+                map,
+            },
+            None => State::for_member_payload(frame.effective_size),
+        };
         Ok(Frame::Header(frame))
     }
 }
@@ -1358,9 +1523,10 @@ impl UstarKind {
     fn from_header(
         position: u64,
         block: &Block,
+        typeflag: u8,
         has_extended_target: bool,
     ) -> Result<Self, FrameError> {
-        let kind = Self::try_from_framed(position, block[TYPEFLAG_OFFSET])?;
+        let kind = Self::try_from_framed(position, typeflag)?;
         match kind {
             Self::HardLink | Self::SymbolicLink => Ok(kind),
             _ if has_extended_target || block[LINK_NAME_RANGE.start] != 0 => Err(FrameError::at(
