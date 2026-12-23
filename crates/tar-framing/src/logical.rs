@@ -237,8 +237,11 @@ pub struct MemberPayload<'a, R> {
 ///
 /// The end of the payload is reported once its padding has been read. As with
 /// [`MemberPayload`], dropping this reader early leaves the rest of the payload to
-/// [`TarReader::next_frame`]. A framing error is returned as an [`io::Error`]
-/// that wraps the [`FrameError`].
+/// [`TarReader::next_frame`].
+///
+/// Errors are [`io::Error`]s that wrap the [`FrameError`]. Their kind is that of
+/// the underlying reader's error, [`io::ErrorKind::UnexpectedEof`] for a truncated
+/// payload, and [`io::ErrorKind::InvalidData`] otherwise.
 pub struct MemberReader<'a, R> {
     reader: &'a mut PayloadReader<R>,
 }
@@ -1382,37 +1385,38 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn member_reader_reports_truncation_like_chunk_reads() {
+    #[test]
+    fn member_reader_reports_truncation_like_chunk_reads() {
         let mut bytes = header(b'0', (BLOCK_SIZE + 1) as u64).to_vec();
         append_payload(&mut bytes, &[b'x'; BLOCK_SIZE + 1]);
         for len in BLOCK_SIZE..bytes.len() {
-            let mut errors = Vec::new();
-            for chunked in [true, false] {
-                let mut reader = TarReader::new(ChunkedReader::new(bytes[..len].to_vec(), 100));
-                let Ok(Some(mut member)) = reader.next_frame().await else {
-                    panic!("expected member");
-                };
-                let error = if chunked {
-                    member
-                        .payload
-                        .next_chunk(&mut Vec::new(), usize::MAX / 2)
-                        .await
-                        .expect_err("the payload is truncated")
-                } else {
-                    member
-                        .payload
-                        .into_async_read()
-                        .read_to_end(&mut Vec::new())
-                        .await
-                        .expect_err("the payload is truncated")
-                        .downcast()
-                        .expect("a framing error")
-                };
-                errors.push(format!("{error:?}"));
-                assert!(matches!(reader.next_frame().await, Ok(None)), "{len}");
-            }
-            assert_eq!(errors[0], errors[1], "{len}");
+            let [chunk_error, reader_error] = [true, false].map(|chunked| {
+                ready_ok(async {
+                    let mut reader = TarReader::new(ChunkedReader::new(bytes[..len].to_vec(), 100));
+                    let mut payload = next_member(&mut reader).await?.payload;
+                    let error = if chunked {
+                        payload
+                            .next_chunk(&mut Vec::new(), BLOCK_SIZE * 2)
+                            .await
+                            .expect_err("the payload is truncated")
+                    } else {
+                        let error = payload
+                            .into_async_read()
+                            .read_to_end(&mut Vec::new())
+                            .await
+                            .expect_err("the payload is truncated");
+                        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "{len}");
+                        error.downcast().expect("a framing error")
+                    };
+                    assert!(reader.next_frame().await?.is_none(), "{len}");
+                    Ok(error)
+                })
+            });
+            assert_eq!(
+                format!("{reader_error:?}"),
+                format!("{chunk_error:?}"),
+                "{len}"
+            );
         }
     }
 
