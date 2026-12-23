@@ -82,7 +82,7 @@ use std::{
     task::{Context, Poll, ready},
 };
 
-use tokio::io::{AsyncRead, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt as _, ReadBuf};
 
 use crate::{
     ArchiveFormat, BLOCK_SIZE, Block, DEFAULT_MAX_GLOBAL_PAX_EXTENSIONS_SIZE,
@@ -753,6 +753,112 @@ impl<R: AsyncRead + Unpin> TarStream<R> {
         Ok(true)
     }
 
+    /// Reads ordinary-member payload bytes, excluding final padding, into `output`.
+    ///
+    /// Every payload byte read goes to `output` in the same call, so nothing is
+    /// retained when this returns [`Poll::Pending`]. The end of the payload is
+    /// reported only after its padding has been read.
+    pub(crate) fn poll_read_member(
+        &mut self,
+        context: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<Result<(), FrameError>> {
+        let result = ready!(self.poll_read_member_inner(context, output));
+        Poll::Ready(self.fail_on_error(result))
+    }
+
+    fn poll_read_member_inner(
+        &mut self,
+        context: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<Result<(), FrameError>> {
+        let remaining = self.member_remaining()?;
+        if remaining == 0 {
+            return self.poll_finish_member_block_inner(context);
+        }
+        if output.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        self.poll_read_member_bytes(context, remaining, output)
+    }
+
+    /// Discards what is left of a block that [`Self::poll_read_member`] stopped within.
+    pub(crate) fn poll_finish_member_block(
+        &mut self,
+        context: &mut Context<'_>,
+    ) -> Poll<Result<(), FrameError>> {
+        let result = ready!(self.poll_finish_member_block_inner(context));
+        Poll::Ready(self.fail_on_error(result))
+    }
+
+    fn poll_finish_member_block_inner(
+        &mut self,
+        context: &mut Context<'_>,
+    ) -> Poll<Result<(), FrameError>> {
+        let mut discarded = [0; BLOCK_SIZE];
+        while self.input.block_offset() != 0 {
+            let mut output = ReadBuf::new(&mut discarded[self.input.block_offset()..]);
+            ready!(self.poll_read_member_bytes(context, BLOCK_SIZE as u64, &mut output))?;
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    /// Reads up to `limit` physical bytes of the current member into `output`,
+    /// which must have space left.
+    fn poll_read_member_bytes(
+        &mut self,
+        context: &mut Context<'_>,
+        limit: u64,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<Result<(), FrameError>> {
+        let remaining = self.member_remaining()?;
+        let chunk = &mut self.member_chunk;
+        if self.block_len != 0 {
+            let len = std::mem::take(&mut self.block_len);
+            chunk.buffer.clear();
+            chunk.buffer.extend_from_slice(&self.block[..len]);
+            chunk.unread = 0..len;
+        }
+        let filled = output.filled().len();
+        if chunk.unread.is_empty() {
+            let reader = &mut self.input.reader;
+            ready!(Pin::new(&mut reader.take(limit)).poll_read(context, output)).map_err(
+                |source| FrameError::at(self.input.position, FrameErrorInner::Io { source }),
+            )?;
+        } else {
+            // A cancelled block or chunk read can supply part or all of this read.
+            let unread = &chunk.buffer[chunk.unread.clone()];
+            let len = unread
+                .len()
+                .min(output.remaining())
+                .min(usize::try_from(limit).unwrap_or(usize::MAX));
+            output.put_slice(&unread[..len]);
+            chunk.unread.start += len;
+        }
+        let read = output.filled().len() - filled;
+        if read == 0 {
+            let partial_len = self.input.block_offset();
+            let error = if partial_len == 0 {
+                FrameError::truncated_payload(self.input.position, DataOwner::Member, remaining)
+            } else {
+                FrameError::at(
+                    self.input.position - partial_len as u64,
+                    FrameErrorInner::IncompleteBlock { read: partial_len },
+                )
+            };
+            return Poll::Ready(Err(error));
+        }
+        self.input.position = self.input.position_after(read)?;
+        let remaining = remaining.saturating_sub(read as u64);
+        self.state = if self.input.block_offset() == 0 {
+            State::for_member_payload(remaining)
+        } else {
+            // Even an exhausted payload has padding left to read.
+            State::ReadingMember { remaining }
+        };
+        Poll::Ready(Ok(()))
+    }
+
     fn fail_on_error<T>(&mut self, result: Result<T, FrameError>) -> Result<T, FrameError> {
         if result.is_err() {
             self.state = State::Failed;
@@ -1225,7 +1331,7 @@ impl<R: AsyncRead + Unpin> BlockReader<R> {
     ) -> Result<(), FrameError> {
         let record_size = u64::from(blocking_factor) * BLOCK_SIZE as u64;
         while !self.position.is_multiple_of(record_size) {
-            let partial = (self.position % BLOCK_SIZE as u64) as usize;
+            let partial = self.block_offset();
             let buffer = &mut block[..BLOCK_SIZE - partial];
             let read = self.read_once(buffer).await?;
             if read == 0 {
@@ -1258,6 +1364,11 @@ impl<R: AsyncRead + Unpin> BlockReader<R> {
             .await
             .map_err(|source| FrameError::at(self.position, FrameErrorInner::Io { source }))?;
         Ok(buffer.filled().len())
+    }
+
+    /// Returns how much of the current block is consumed.
+    fn block_offset(&self) -> usize {
+        (self.position % BLOCK_SIZE as u64) as usize
     }
 
     fn position_after(&self, len: usize) -> Result<u64, FrameError> {

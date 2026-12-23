@@ -4,9 +4,14 @@
 //! they describe. Each member carries a compact borrowed [`Header`], and each
 //! PAX member carries one unified [`PaxState`].
 
-use std::mem;
+use std::{
+    future::poll_fn,
+    io, mem,
+    pin::Pin,
+    task::{Context, Poll},
+};
 
-use tokio::io::AsyncRead;
+use tokio::io::{AsyncRead, ReadBuf};
 
 use crate::{
     ArchiveFormat, Block, FrameError, FrameErrorInner, GnuKind, PaxKind, PaxValue, StreamPolicy,
@@ -228,6 +233,16 @@ pub struct MemberPayload<'a, R> {
     reader: &'a mut PayloadReader<R>,
 }
 
+/// An [`AsyncRead`] over what is left of one member's payload, excluding padding.
+///
+/// The end of the payload is reported once its padding has been read. As with
+/// [`MemberPayload`], dropping this reader early leaves the rest of the payload to
+/// [`TarReader::next_frame`]. A framing error is returned as an [`io::Error`]
+/// that wraps the [`FrameError`].
+pub struct MemberReader<'a, R> {
+    reader: &'a mut PayloadReader<R>,
+}
+
 /// A logical reader that assembles physical frames into archive-level items.
 ///
 /// Unlike [`TarStream`], this API attaches pax or GNU extension state to the
@@ -435,6 +450,7 @@ impl<R: AsyncRead + Unpin> TarReader<R> {
 
 impl<R: AsyncRead + Unpin> PayloadReader<R> {
     async fn drain_payload(&mut self) -> Result<(), FrameError> {
+        poll_fn(|context| self.stream.poll_finish_member_block(context)).await?;
         while self
             .stream
             .read_member_chunk(&mut self.drain_buffer, PAYLOAD_DRAIN_CHUNK_BYTES)
@@ -444,7 +460,7 @@ impl<R: AsyncRead + Unpin> PayloadReader<R> {
     }
 }
 
-impl<R: AsyncRead + Unpin> MemberPayload<'_, R> {
+impl<'a, R: AsyncRead + Unpin> MemberPayload<'a, R> {
     /// Returns the next meaningful payload block, excluding final padding in `len`.
     pub async fn next_block(&mut self) -> Result<Option<PayloadBlock>, FrameError> {
         let Some((position, block, len)) = self.reader.stream.read_member_block().await? else {
@@ -479,9 +495,42 @@ impl<R: AsyncRead + Unpin> MemberPayload<'_, R> {
             .await
     }
 
+    /// Converts the rest of the payload into an [`AsyncRead`].
+    ///
+    /// Payload bytes are read directly into the caller's buffer, without
+    /// staging whole blocks. Unlike [`Self::next_chunk`], small reads are passed
+    /// on to the underlying reader as they are.
+    pub fn into_async_read(self) -> MemberReader<'a, R> {
+        MemberReader {
+            reader: self.reader,
+        }
+    }
+
     /// Discards and validates all remaining payload bytes using reusable storage.
     pub async fn skip(self) -> Result<(), FrameError> {
         self.reader.drain_payload().await
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for MemberReader<'_, R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.get_mut()
+            .reader
+            .stream
+            .poll_read_member(context, buffer)
+            .map_err(|error| {
+                let kind = match &error.inner {
+                    FrameErrorInner::Io { source } => source.kind(),
+                    FrameErrorInner::IncompleteBlock { .. }
+                    | FrameErrorInner::TruncatedPayload { .. } => io::ErrorKind::UnexpectedEof,
+                    _ => io::ErrorKind::InvalidData,
+                };
+                io::Error::new(kind, error)
+            })
     }
 }
 
@@ -497,7 +546,7 @@ fn reject_nul(position: u64, field: &'static str, value: &[u8]) -> Result<(), Fr
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::{AsyncRead, AsyncWriteExt as _, duplex};
+    use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, duplex};
 
     use super::*;
     use crate::{
@@ -1267,6 +1316,104 @@ mod tests {
             assert_eq!(next.header.position, next_position);
             Ok(())
         });
+    }
+
+    #[tokio::test]
+    async fn reads_member_payload_into_caller_buffers() -> Result<(), FrameError> {
+        #[derive(Clone, Copy, Debug)]
+        enum CancelFirst {
+            Nothing,
+            BlockRead,
+            ChunkRead,
+        }
+
+        let contents = (0..251_u8)
+            .cycle()
+            .take(BLOCK_SIZE * 2 + 17)
+            .collect::<Vec<_>>();
+        let (bytes, next_position) = member_followed_by_empty_member(&contents);
+        // Suspend at every byte of the payload and its padding.
+        for (cancel_first, pending_range) in [
+            (CancelFirst::Nothing, BLOCK_SIZE..BLOCK_SIZE * 4),
+            (CancelFirst::BlockRead, BLOCK_SIZE..BLOCK_SIZE * 2),
+            (CancelFirst::ChunkRead, BLOCK_SIZE..BLOCK_SIZE * 4),
+        ] {
+            for pending_at in pending_range {
+                for (read_len, stop_at) in [
+                    (100, 0),
+                    (100, 700),
+                    (BLOCK_SIZE, BLOCK_SIZE),
+                    (100, contents.len()),
+                    (contents.len() + 1, contents.len() + 1),
+                ] {
+                    let mut reader =
+                        TarReader::new(ChunkedReader::pending_once(bytes.clone(), pending_at));
+                    let mut payload = next_member(&mut reader).await?.payload;
+                    match cancel_first {
+                        CancelFirst::Nothing => {}
+                        CancelFirst::BlockRead => cancel_pending(payload.next_block()),
+                        CancelFirst::ChunkRead => {
+                            cancel_pending(payload.next_chunk(&mut Vec::new(), contents.len()));
+                        }
+                    }
+
+                    let mut actual = Vec::new();
+                    let mut member_reader = payload.into_async_read();
+                    while actual.len() < stop_at {
+                        let mut buffer = vec![0; read_len.min(stop_at - actual.len())];
+                        let read = member_reader
+                            .read(&mut buffer)
+                            .await
+                            .expect("payload should read");
+                        if read == 0 {
+                            break;
+                        }
+                        actual.extend_from_slice(&buffer[..read]);
+                    }
+
+                    let case = (cancel_first, pending_at, read_len, stop_at);
+                    assert_eq!(actual, contents[..stop_at.min(contents.len())], "{case:?}");
+                    let next = next_member(&mut reader).await?;
+                    assert_eq!(next.header.position, next_position, "{case:?}");
+                    assert!(reader.next_frame().await?.is_none(), "{case:?}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn member_reader_reports_truncation_like_chunk_reads() {
+        let mut bytes = header(b'0', (BLOCK_SIZE + 1) as u64).to_vec();
+        append_payload(&mut bytes, &[b'x'; BLOCK_SIZE + 1]);
+        for len in BLOCK_SIZE..bytes.len() {
+            let mut errors = Vec::new();
+            for chunked in [true, false] {
+                let mut reader = TarReader::new(ChunkedReader::new(bytes[..len].to_vec(), 100));
+                let Ok(Some(mut member)) = reader.next_frame().await else {
+                    panic!("expected member");
+                };
+                let error = if chunked {
+                    member
+                        .payload
+                        .next_chunk(&mut Vec::new(), usize::MAX / 2)
+                        .await
+                        .expect_err("the payload is truncated")
+                } else {
+                    member
+                        .payload
+                        .into_async_read()
+                        .read_to_end(&mut Vec::new())
+                        .await
+                        .expect_err("the payload is truncated")
+                        .downcast()
+                        .expect("a framing error")
+                };
+                errors.push(format!("{error:?}"));
+                assert!(matches!(reader.next_frame().await, Ok(None)), "{len}");
+            }
+            assert_eq!(errors[0], errors[1], "{len}");
+        }
     }
 
     #[test]
