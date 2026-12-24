@@ -594,7 +594,7 @@ fn reject_nul(position: u64, field: &'static str, value: &[u8]) -> Result<(), Fr
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, duplex};
+    use tokio::io::{AsyncRead, AsyncWriteExt as _, duplex};
 
     use super::*;
     use crate::{
