@@ -669,9 +669,8 @@ impl<R: AsyncRead + Unpin> TarStream<R> {
     }
 
     /// Rewinds to the start of `read`, which was cancelled after reading `bytes`.
-    pub(crate) fn unread_member(&mut self, read: MemberRead, mut bytes: Vec<u8>) {
-        // A read waits only once it has read all of these, so usually none are left.
-        bytes.extend_from_slice(&self.unread.get_ref()[self.unread.position() as usize..]);
+    pub(crate) fn unread_member(&mut self, read: MemberRead, bytes: Vec<u8>) {
+        // A read waits only once it has read all of `self.unread`, so none are left.
         self.unread = Cursor::new(bytes);
         self.advance_member(read.position, read.remaining);
     }

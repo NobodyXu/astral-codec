@@ -242,7 +242,7 @@ pub struct MemberPayload<'a, R> {
 /// the underlying reader's error, [`io::ErrorKind::UnexpectedEof`] for a truncated
 /// payload, and [`io::ErrorKind::InvalidData`] otherwise.
 pub struct MemberReader<'a, R> {
-    reader: &'a mut PayloadReader<R>,
+    stream: &'a mut TarStream<R>,
 }
 
 /// A logical reader that assembles physical frames into archive-level items.
@@ -478,9 +478,7 @@ impl<R: AsyncRead + Unpin> PayloadReader<R> {
             // Unlike `read_to_end`, this is documented to be cancel safe.
             if let Err(error) = reader.read_buf(&mut self.chunk).await {
                 self.chunk_read = None;
-                return Err(error.downcast().unwrap_or_else(|source| {
-                    FrameError::at(read.position, FrameErrorInner::Io { source })
-                }));
+                return Err(FrameError::from_io_error(read.position, error));
             }
         }
         self.chunk_read = None;
@@ -489,7 +487,13 @@ impl<R: AsyncRead + Unpin> PayloadReader<R> {
 
     async fn drain_payload(&mut self) -> Result<(), FrameError> {
         while let Some(read) = self.plan_read(PAYLOAD_DRAIN_CHUNK_BYTES)? {
-            self.read_chunk(read).await?;
+            // Nothing read is needed again, so a cancelled read has nothing to give back.
+            self.chunk.reserve(read.len);
+            MemberBytes(&mut self.stream)
+                .take(read.len as u64)
+                .read_buf(&mut self.chunk)
+                .await
+                .map_err(|error| FrameError::from_io_error(read.position, error))?;
             self.chunk.clear();
         }
         Ok(())
@@ -549,7 +553,7 @@ impl<'a, R: AsyncRead + Unpin> MemberPayload<'a, R> {
     pub fn into_async_read(self) -> MemberReader<'a, R> {
         self.reader.unread_cancelled();
         MemberReader {
-            reader: self.reader,
+            stream: &mut self.reader.stream,
         }
     }
 
@@ -565,7 +569,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for MemberReader<'_, R> {
         context: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let stream = &mut self.get_mut().reader.stream;
+        let stream = &mut *self.get_mut().stream;
         while let Some(read) = stream
             .plan_member_read(BLOCK_SIZE)
             .map_err(FrameError::into_io_error)?
@@ -1440,10 +1444,16 @@ mod tests {
                     let mut reader = TarReader::new(ChunkedReader::new(bytes[..len].to_vec(), 100));
                     let mut payload = next_member(&mut reader).await?.payload;
                     let error = if chunked {
-                        payload
+                        let error = payload
                             .next_chunk(&mut Vec::new(), BLOCK_SIZE * 2)
                             .await
-                            .expect_err("the payload is truncated")
+                            .expect_err("the payload is truncated");
+                        // The failed read is not given back like a cancelled one.
+                        payload
+                            .next_chunk(&mut Vec::new(), BLOCK_SIZE)
+                            .await
+                            .expect_err("the reader has failed");
+                        error
                     } else {
                         let error = payload
                             .into_async_read()
