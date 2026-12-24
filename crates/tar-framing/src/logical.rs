@@ -5,20 +5,19 @@
 //! PAX member carries one unified [`PaxState`].
 
 use std::{
-    future::poll_fn,
     io, mem,
     pin::Pin,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
 
-use tokio::io::{AsyncRead, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt as _, ReadBuf};
 
 use crate::{
-    ArchiveFormat, Block, FrameError, FrameErrorInner, GnuKind, PaxKind, PaxValue, StreamPolicy,
-    UstarKind,
+    ArchiveFormat, BLOCK_SIZE, Block, FrameError, FrameErrorInner, GnuKind, PaxKind, PaxValue,
+    StreamPolicy, UstarKind,
     header::{GNAME_RANGE, LINK_NAME_RANGE, UNAME_RANGE},
     pax::GlobalPaxRecords,
-    stream::{DataFrame, DataOwner, Frame, HeaderFrame, State, TarStream},
+    stream::{DataFrame, DataOwner, Frame, HeaderFrame, MemberBytes, MemberRead, State, TarStream},
 };
 
 pub use crate::{PaxExtension, PaxState};
@@ -268,7 +267,11 @@ pub struct TarReader<R> {
 /// the logical [`Header`] borrows reusable header storage.
 struct PayloadReader<R> {
     stream: TarStream<R>,
-    drain_buffer: Vec<u8>,
+    /// What [`Self::read_chunk`] reads into, empty between reads.
+    chunk: Vec<u8>,
+    /// The read that is filling `chunk`. A read that finds one here follows a
+    /// cancelled read.
+    chunk_read: Option<MemberRead>,
 }
 
 /// Logical member extension state retained across cancellation of [`TarReader::next_frame`].
@@ -387,7 +390,8 @@ impl<R> TarReader<R> {
             global_pax_records: GlobalPaxRecords::default(),
             payload: PayloadReader {
                 stream: TarStream::new(reader),
-                drain_buffer: Vec::new(),
+                chunk: Vec::new(),
+                chunk_read: None,
             },
             header_storage: HeaderStorage::default(),
             pending_extensions: PendingExtensions::default(),
@@ -452,13 +456,42 @@ impl<R: AsyncRead + Unpin> TarReader<R> {
 }
 
 impl<R: AsyncRead + Unpin> PayloadReader<R> {
+    /// Gives what a cancelled read has read back to the stream.
+    fn unread_cancelled(&mut self) {
+        if let Some(read) = self.chunk_read.take() {
+            self.stream.unread_member(read, mem::take(&mut self.chunk));
+        }
+    }
+
+    /// Plans the next read of at least `target_len` bytes in whole blocks.
+    fn plan_read(&mut self, target_len: usize) -> Result<Option<MemberRead>, FrameError> {
+        self.unread_cancelled();
+        self.stream.plan_member_read(target_len)
+    }
+
+    /// Fills the empty `chunk` with all of `read`.
+    async fn read_chunk(&mut self, read: MemberRead) -> Result<(), FrameError> {
+        self.chunk.reserve(read.len);
+        self.chunk_read = Some(read);
+        let mut reader = MemberBytes(&mut self.stream).take(read.len as u64);
+        while self.chunk.len() < read.len {
+            // Unlike `read_to_end`, this is documented to be cancel safe.
+            if let Err(error) = reader.read_buf(&mut self.chunk).await {
+                self.chunk_read = None;
+                return Err(error.downcast().unwrap_or_else(|source| {
+                    FrameError::at(read.position, FrameErrorInner::Io { source })
+                }));
+            }
+        }
+        self.chunk_read = None;
+        Ok(())
+    }
+
     async fn drain_payload(&mut self) -> Result<(), FrameError> {
-        poll_fn(|context| self.stream.poll_finish_member_block(context)).await?;
-        while self
-            .stream
-            .read_member_chunk(&mut self.drain_buffer, PAYLOAD_DRAIN_CHUNK_BYTES)
-            .await?
-        {}
+        while let Some(read) = self.plan_read(PAYLOAD_DRAIN_CHUNK_BYTES)? {
+            self.read_chunk(read).await?;
+            self.chunk.clear();
+        }
         Ok(())
     }
 }
@@ -466,13 +499,17 @@ impl<R: AsyncRead + Unpin> PayloadReader<R> {
 impl<'a, R: AsyncRead + Unpin> MemberPayload<'a, R> {
     /// Returns the next meaningful payload block, excluding final padding in `len`.
     pub async fn next_block(&mut self) -> Result<Option<PayloadBlock>, FrameError> {
-        let Some((position, block, len)) = self.reader.stream.read_member_block().await? else {
+        let Some(read) = self.reader.plan_read(BLOCK_SIZE)? else {
             return Ok(None);
         };
+        self.reader.read_chunk(read).await?;
+        let mut block = [0; BLOCK_SIZE];
+        block.copy_from_slice(&self.reader.chunk);
+        self.reader.chunk.clear();
         Ok(Some(PayloadBlock {
-            position,
-            block: *block,
-            len,
+            position: read.position,
+            block,
+            len: read.payload_len(),
         }))
     }
 
@@ -492,10 +529,16 @@ impl<'a, R: AsyncRead + Unpin> MemberPayload<'a, R> {
         buffer: &mut Vec<u8>,
         target_len: usize,
     ) -> Result<bool, FrameError> {
-        self.reader
-            .stream
-            .read_member_chunk(buffer, target_len)
-            .await
+        let Some(read) = self.reader.plan_read(target_len)? else {
+            return Ok(false);
+        };
+        // Read into the caller's allocation, kept here across cancellation.
+        buffer.clear();
+        mem::swap(&mut self.reader.chunk, buffer);
+        self.reader.read_chunk(read).await?;
+        self.reader.chunk.truncate(read.payload_len());
+        mem::swap(&mut self.reader.chunk, buffer);
+        Ok(true)
     }
 
     /// Converts the rest of the payload into an [`AsyncRead`].
@@ -504,6 +547,7 @@ impl<'a, R: AsyncRead + Unpin> MemberPayload<'a, R> {
     /// staging whole blocks. Unlike [`Self::next_chunk`], small reads are passed
     /// on to the underlying reader as they are.
     pub fn into_async_read(self) -> MemberReader<'a, R> {
+        self.reader.unread_cancelled();
         MemberReader {
             reader: self.reader,
         }
@@ -521,19 +565,20 @@ impl<R: AsyncRead + Unpin> AsyncRead for MemberReader<'_, R> {
         context: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        self.get_mut()
-            .reader
-            .stream
-            .poll_read_member(context, buffer)
-            .map_err(|error| {
-                let kind = match &error.inner {
-                    FrameErrorInner::Io { source } => source.kind(),
-                    FrameErrorInner::IncompleteBlock { .. }
-                    | FrameErrorInner::TruncatedPayload { .. } => io::ErrorKind::UnexpectedEof,
-                    _ => io::ErrorKind::InvalidData,
-                };
-                io::Error::new(kind, error)
-            })
+        let stream = &mut self.get_mut().reader.stream;
+        while let Some(read) = stream
+            .plan_member_read(BLOCK_SIZE)
+            .map_err(FrameError::into_io_error)?
+        {
+            if read.remaining != 0 {
+                let mut payload = MemberBytes(stream).take(read.remaining);
+                return Pin::new(&mut payload).poll_read(context, buffer);
+            }
+            let mut padding = [0; BLOCK_SIZE];
+            let mut padding = ReadBuf::new(&mut padding[..read.len]);
+            ready!(Pin::new(&mut MemberBytes(stream)).poll_read(context, &mut padding))?;
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -553,8 +598,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        BLOCK_SIZE, DEFAULT_MAX_GNU_EXTENSION_SIZE, FrameError, FrameErrorInner, PaxKeyword,
-        PaxRecord, PaxValue,
+        DEFAULT_MAX_GNU_EXTENSION_SIZE, FrameError, FrameErrorInner, PaxKeyword, PaxRecord,
+        PaxValue,
         header::{
             GID_RANGE, GNAME_RANGE, LINK_NAME_RANGE, MODE_RANGE, MTIME_RANGE, NAME_RANGE,
             PREFIX_RANGE, UID_RANGE, UNAME_RANGE,

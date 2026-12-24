@@ -18,6 +18,17 @@ impl FrameError {
         Self { position, inner }
     }
 
+    pub(crate) fn into_io_error(self) -> io::Error {
+        let kind = match &self.inner {
+            FrameErrorInner::Io { source } => source.kind(),
+            FrameErrorInner::IncompleteBlock { .. } | FrameErrorInner::TruncatedPayload { .. } => {
+                io::ErrorKind::UnexpectedEof
+            }
+            _ => io::ErrorKind::InvalidData,
+        };
+        io::Error::new(kind, self)
+    }
+
     pub(crate) fn arithmetic_overflow(position: u64, context: &'static str) -> Self {
         Self::at(position, FrameErrorInner::ArithmeticOverflow { context })
     }

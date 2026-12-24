@@ -523,7 +523,7 @@ async fn decode_payload(fixture: &Fixture, mode: DecodeMode) -> (u64, u64) {
     let mut reader = TarReader::new(fixture.archive.as_slice());
     let mut entries = 0_u64;
     let mut payload_bytes = 0_u64;
-    let mut chunk = Vec::new();
+    let mut chunk = Vec::with_capacity(PAYLOAD_CHUNK_BYTES);
     while let Some(frame) = reader
         .next_frame()
         .await
@@ -555,18 +555,16 @@ async fn decode_payload(fixture: &Fixture, mode: DecodeMode) -> (u64, u64) {
                 }
             }
             DecodeMode::AsyncRead => {
-                chunk.resize(PAYLOAD_CHUNK_BYTES, 0);
                 let mut payload = member.payload.into_async_read();
-                loop {
-                    let read = payload
-                        .read(&mut chunk)
-                        .await
-                        .expect("fixture payload should read");
-                    if read == 0 {
-                        break;
-                    }
-                    payload_bytes +=
-                        u64::try_from(read).expect("payload read length should be representable");
+                while payload
+                    .read_buf(&mut chunk)
+                    .await
+                    .expect("fixture payload should read")
+                    != 0
+                {
+                    payload_bytes += u64::try_from(chunk.len())
+                        .expect("payload read length should be representable");
+                    chunk.clear();
                 }
             }
             DecodeMode::Skip => {
