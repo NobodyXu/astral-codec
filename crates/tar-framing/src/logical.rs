@@ -1511,11 +1511,10 @@ mod tests {
                     }
                 }
 
-                assert_eq!(
-                    next_member(&mut reader).await?.header.position,
-                    next_member_position,
-                    "{operation:?}"
-                );
+                let mut next = next_member(&mut reader).await?;
+                assert_eq!(next.header.position, next_member_position, "{operation:?}");
+                // The cancelled read is not continued in the next member.
+                assert!(next.payload.next_block().await?.is_none(), "{operation:?}");
                 assert!(reader.next_frame().await?.is_none(), "{operation:?}");
                 Ok(())
             });
