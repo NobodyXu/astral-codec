@@ -644,28 +644,19 @@ impl<R: AsyncRead + Unpin> TarStream<R> {
         &mut self,
         target_len: usize,
     ) -> Result<Option<MemberRead>, FrameError> {
-        let result = self.plan_member_read_inner(target_len);
+        let result = self
+            .member_remaining()
+            .and_then(|remaining| MemberRead::plan(self.input.position, remaining, target_len));
         self.fail_on_error(result)
     }
 
-    fn plan_member_read_inner(&self, target_len: usize) -> Result<Option<MemberRead>, FrameError> {
-        let remaining = self.member_remaining()?;
-        let position = self.input.position;
-        let block_offset = self.input.block_offset();
-        let len = target_len
-            .max(BLOCK_SIZE)
-            .min(usize::try_from(remaining).unwrap_or(usize::MAX))
-            .checked_add(block_offset)
-            .and_then(|end| end.checked_next_multiple_of(BLOCK_SIZE))
-            .ok_or_else(|| {
-                FrameError::arithmetic_overflow(position, "member payload chunk physical length")
-            })?
-            - block_offset;
-        Ok((len != 0).then_some(MemberRead {
-            position,
-            remaining,
-            len,
-        }))
+    /// Plans to continue `read`, which was cancelled, with a new `target_len`.
+    pub(crate) fn replan_member_read(
+        &mut self,
+        read: MemberRead,
+        target_len: usize,
+    ) -> Result<Option<MemberRead>, FrameError> {
+        self.fail_on_error(MemberRead::plan(read.position, read.remaining, target_len))
     }
 
     /// Rewinds to the start of `read`, which was cancelled after reading `bytes`.
@@ -1112,6 +1103,24 @@ pub(crate) struct MemberRead {
 }
 
 impl MemberRead {
+    fn plan(position: u64, remaining: u64, target_len: usize) -> Result<Option<Self>, FrameError> {
+        let block_offset = (position % BLOCK_SIZE as u64) as usize;
+        let len = target_len
+            .max(BLOCK_SIZE)
+            .min(usize::try_from(remaining).unwrap_or(usize::MAX))
+            .checked_add(block_offset)
+            .and_then(|end| end.checked_next_multiple_of(BLOCK_SIZE))
+            .ok_or_else(|| {
+                FrameError::arithmetic_overflow(position, "member payload chunk physical length")
+            })?
+            - block_offset;
+        Ok((len != 0).then_some(Self {
+            position,
+            remaining,
+            len,
+        }))
+    }
+
     /// Returns how many of the bytes to read are payload.
     pub(crate) fn payload_len(&self) -> usize {
         self.remaining.min(self.len as u64) as usize

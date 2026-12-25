@@ -267,7 +267,7 @@ pub struct TarReader<R> {
 /// the logical [`Header`] borrows reusable header storage.
 struct PayloadReader<R> {
     stream: TarStream<R>,
-    /// What [`Self::read_chunk`] reads into, empty between reads.
+    /// What [`Self::read_chunk`] reads into, empty unless a read was cancelled.
     chunk: Vec<u8>,
     /// The read that is filling `chunk`. A read that finds one here follows a
     /// cancelled read.
@@ -456,24 +456,27 @@ impl<R: AsyncRead + Unpin> TarReader<R> {
 }
 
 impl<R: AsyncRead + Unpin> PayloadReader<R> {
-    /// Gives what a cancelled read has read back to the stream.
-    fn unread_cancelled(&mut self) {
-        if let Some(read) = self.chunk_read.take() {
-            self.stream.unread_member(read, mem::take(&mut self.chunk));
-        }
-    }
-
-    /// Plans the next read of at least `target_len` bytes in whole blocks.
+    /// Plans the next read of at least `target_len` bytes in whole blocks, which
+    /// continues a cancelled read where possible.
     fn plan_read(&mut self, target_len: usize) -> Result<Option<MemberRead>, FrameError> {
-        self.unread_cancelled();
+        if let Some(cancelled) = self.chunk_read.take() {
+            let read = self.stream.replan_member_read(cancelled, target_len)?;
+            if read.is_some_and(|read| self.chunk.len() <= read.len) {
+                return Ok(read);
+            }
+            // More than the new target has been read already.
+            self.stream
+                .unread_member(cancelled, mem::take(&mut self.chunk));
+        }
         self.stream.plan_member_read(target_len)
     }
 
-    /// Fills the empty `chunk` with all of `read`.
+    /// Fills `chunk` with all of `read`, of which it holds what a cancelled read has read.
     async fn read_chunk(&mut self, read: MemberRead) -> Result<(), FrameError> {
-        self.chunk.reserve(read.len);
+        let unfilled = read.len - self.chunk.len();
+        self.chunk.reserve(unfilled);
         self.chunk_read = Some(read);
-        let mut reader = MemberBytes(&mut self.stream).take(read.len as u64);
+        let mut reader = MemberBytes(&mut self.stream).take(unfilled as u64);
         while self.chunk.len() < read.len {
             // Unlike `read_to_end`, this is documented to be cancel safe.
             if let Err(error) = reader.read_buf(&mut self.chunk).await {
@@ -486,8 +489,10 @@ impl<R: AsyncRead + Unpin> PayloadReader<R> {
     }
 
     async fn drain_payload(&mut self) -> Result<(), FrameError> {
-        while let Some(read) = self.plan_read(PAYLOAD_DRAIN_CHUNK_BYTES)? {
-            // Nothing read is needed again, so a cancelled read has nothing to give back.
+        // Nothing read is needed again, including by a cancelled read.
+        self.chunk_read = None;
+        self.chunk.clear();
+        while let Some(read) = self.stream.plan_member_read(PAYLOAD_DRAIN_CHUNK_BYTES)? {
             self.chunk.reserve(read.len);
             MemberBytes(&mut self.stream)
                 .take(read.len as u64)
@@ -536,9 +541,11 @@ impl<'a, R: AsyncRead + Unpin> MemberPayload<'a, R> {
         let Some(read) = self.reader.plan_read(target_len)? else {
             return Ok(false);
         };
-        // Read into the caller's allocation, kept here across cancellation.
         buffer.clear();
-        mem::swap(&mut self.reader.chunk, buffer);
+        if self.reader.chunk.is_empty() {
+            // Read into the caller's allocation, kept here across cancellation.
+            mem::swap(&mut self.reader.chunk, buffer);
+        }
         self.reader.read_chunk(read).await?;
         self.reader.chunk.truncate(read.payload_len());
         mem::swap(&mut self.reader.chunk, buffer);
@@ -551,10 +558,15 @@ impl<'a, R: AsyncRead + Unpin> MemberPayload<'a, R> {
     /// staging whole blocks. Unlike [`Self::next_chunk`], small reads are passed
     /// on to the underlying reader as they are.
     pub fn into_async_read(self) -> MemberReader<'a, R> {
-        self.reader.unread_cancelled();
-        MemberReader {
-            stream: &mut self.reader.stream,
+        let PayloadReader {
+            stream,
+            chunk,
+            chunk_read,
+        } = self.reader;
+        if let Some(cancelled) = chunk_read.take() {
+            stream.unread_member(cancelled, mem::take(chunk));
         }
+        MemberReader { stream }
     }
 
     /// Discards and validates all remaining payload bytes using reusable storage.
