@@ -9,7 +9,10 @@ use tar_framing::{
     logical::TarReader,
     write::{PaxMember, append_pax_record, end_marker_bytes, frame_pax_member_into},
 };
-use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
+use tokio::{
+    io::AsyncReadExt as _,
+    runtime::{Builder as RuntimeBuilder, Runtime},
+};
 
 const LARGE_FILE_BYTES: usize = 16 * 1024 * 1024;
 const SMALL_FILE_BYTES: usize = 1024;
@@ -107,6 +110,7 @@ impl fmt::Display for Fixture {
 enum DecodeMode {
     Block,
     Chunk,
+    AsyncRead,
     Skip,
 }
 
@@ -115,6 +119,7 @@ impl fmt::Display for DecodeMode {
         formatter.write_str(match self {
             Self::Block => "next_block",
             Self::Chunk => "next_chunk",
+            Self::AsyncRead => "async_read",
             Self::Skip => "skip",
         })
     }
@@ -518,7 +523,7 @@ async fn decode_payload(fixture: &Fixture, mode: DecodeMode) -> (u64, u64) {
     let mut reader = TarReader::new(fixture.archive.as_slice());
     let mut entries = 0_u64;
     let mut payload_bytes = 0_u64;
-    let mut chunk = Vec::new();
+    let mut chunk = Vec::with_capacity(PAYLOAD_CHUNK_BYTES);
     while let Some(frame) = reader
         .next_frame()
         .await
@@ -547,6 +552,19 @@ async fn decode_payload(fixture: &Fixture, mode: DecodeMode) -> (u64, u64) {
                 {
                     payload_bytes += u64::try_from(chunk.len())
                         .expect("payload chunk length should be representable");
+                }
+            }
+            DecodeMode::AsyncRead => {
+                let mut payload = member.payload.into_async_read();
+                while payload
+                    .read_buf(&mut chunk)
+                    .await
+                    .expect("fixture payload should read")
+                    != 0
+                {
+                    payload_bytes += u64::try_from(chunk.len())
+                        .expect("payload read length should be representable");
+                    chunk.clear();
                 }
             }
             DecodeMode::Skip => {
@@ -604,13 +622,18 @@ impl fmt::Display for DecodeCase {
 }
 
 fn decode_cases() -> impl Iterator<Item = DecodeCase> {
-    [DecodeMode::Block, DecodeMode::Chunk, DecodeMode::Skip]
-        .into_iter()
-        .flat_map(|mode| {
-            fixtures()
-                .into_iter()
-                .map(move |fixture| DecodeCase { fixture, mode })
-        })
+    [
+        DecodeMode::Block,
+        DecodeMode::Chunk,
+        DecodeMode::AsyncRead,
+        DecodeMode::Skip,
+    ]
+    .into_iter()
+    .flat_map(|mode| {
+        fixtures()
+            .into_iter()
+            .map(move |fixture| DecodeCase { fixture, mode })
+    })
 }
 
 #[divan::bench(name = "decode_payload", args = decode_cases())]

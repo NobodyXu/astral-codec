@@ -11,11 +11,11 @@ license = { workspace = true }
 
 [dependencies]
 thiserror = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["io-util"] }
 
 [dev-dependencies]
 divan = { workspace = true }
-tokio = { workspace = true, features = ["io-util", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt"] }
 
 [[bench]]
 name = "framing"
